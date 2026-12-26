@@ -125,6 +125,8 @@ Choose **This PC** to see drives, **Folder…** (`Ctrl+O`) to start at the curre
 
 The Windows preview includes the live map, the 3D view, search, filters, worktree inspection and **Show in File Explorer**. It skips reparse points and offline placeholders. The sizes are logical file lengths, so sparse files and hard links can inflate totals. Review files in Explorer. Leech does not delete files on Windows. The map compiles its shaders with the `d3dcompiler_47.dll` that ships with Windows. If that fails, Leech draws flat tiles or hides the 3D control.
 
+On fixed local drives, Leech checks that `CACHEDIR.TAG` is a regular file starting with the exact 43-byte signature. Ordinary scans do not collect NTFS cache identities. A tag never authorizes cleanup. Incomplete caches and caches containing Git checkouts, linked worktrees or bare repositories are excluded.
+
 For an unprotected, tagged cache already in the scan, a local Cargo project’s `build.target-dir` can identify a direct child of the project or its parent as a Rust build. Names must match exactly. The directory may be shared. Leech does not follow the configured path or infer past environment or command-line overrides.
 
 ## Explore your disk
