@@ -113,7 +113,7 @@ The Linux workflow uploads the tested package and its runtime dependencies only 
 
 ## Windows preview
 
-Use Windows 10 or 11 on a processor that supports x86-64-v3. AVX2 alone is insufficient. Download the [latest Windows preview (v0.1.9)](https://github.com/cyriltovena/leech/releases/tag/v0.1.9). Compare the ZIP's SHA-256 with its entry in `SHA256SUMS` before extracting it. The preview is unsigned.
+Use Windows 10 or 11 on a processor that supports x86-64-v3. AVX2 alone is insufficient. Download the Windows ZIP from [Releases](https://github.com/cyriltovena/leech/releases). Compare the ZIP's SHA-256 with its entry in `SHA256SUMS` before extracting it. The preview is unsigned.
 
 Open **Leech.exe** to scan your user profile. If the profile is unavailable, Leech starts on the system drive. If Windows reports a missing VCRUNTIME140.dll, install or repair the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe) and retry. See the [Windows ZIP release checks](docs/windows-zip.md) for verification, upgrades and removal.
 

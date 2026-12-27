@@ -19,8 +19,32 @@ Expand-Archive -LiteralPath $zip -DestinationPath $app
 foreach ($file in 'Leech.exe', 'README.md', 'LICENSE', 'Blood-LICENSE.txt', 'THIRD-PARTY-NOTICES.md', 'UNICODE-LICENSE.txt') {
     if ((Get-FileHash -LiteralPath "$app/$file").Hash -ne (Get-FileHash -LiteralPath "$Dist/$file").Hash) { throw "ZIP changed $file" }
 }
+$exe = Join-Path $app Leech.exe
+$info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+$version = Select-String -Path "$PSScriptRoot/../updates.blood" -Pattern '^priv const VERSION: str = "([0-9]+\.[0-9]+\.[0-9]+)"$'
+$expected = $version.Matches[0].Groups[1].Value + '.0'
+if ($info.ProductName -cne 'Leech' -or $info.ProductVersion -cne $expected -or $info.FileVersion -cne $expected) {
+    throw "Expected Leech $expected in the ZIP, got $info"
+}
+
+Add-Type -AssemblyName System.Drawing
+function Get-IconHash($path) {
+    $icon = [Drawing.Icon]::ExtractIcon($path, 0, 32)
+    if (!$icon) { throw "No embedded icon in $path" }
+    $stream = [IO.MemoryStream]::new()
+    try {
+        $icon.Save($stream)
+        $stream.Position = 0
+        (Get-FileHash -InputStream $stream).Hash
+    } finally {
+        $stream.Dispose()
+        $icon.Dispose()
+    }
+}
+if ((Get-IconHash $exe) -ne (Get-IconHash "$PSScriptRoot/../packaging/Leech.ico")) { throw 'Unexpected Leech icon in the ZIP' }
+
 $output = Join-Path $root scan.txt
-$process = Start-Process "$app/Leech.exe" -WorkingDirectory $app -ArgumentList "`"$sample`" --time" `
+$process = Start-Process $exe -WorkingDirectory $app -ArgumentList "`"$sample`" --time" `
     -WindowStyle Hidden -PassThru -RedirectStandardOutput $output
 try {
     if (!$process.WaitForExit(60000)) {

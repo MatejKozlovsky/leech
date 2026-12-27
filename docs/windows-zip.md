@@ -1,8 +1,8 @@
 # Windows ZIP release checks
 
-The Windows workflow packages `dist`, writes `SHA256SUMS` and compares all six extracted files with the originals. On Windows Server 2025 it runs `Leech.exe` from `Leech essai é` with `--time` on a disposable 1,000-byte file. Runs outside pull requests publish the tested ZIP and checksum in the `windows-zip-candidate` artifact. The clean desktop checks below still require separate machines.
+The Windows workflow packages `dist`, writes `SHA256SUMS` and compares all six extracted files with the originals. It checks the extracted Leech version against `updates.blood` and the 32×32 icon against `packaging/Leech.ico`. On Windows Server 2025 it runs `Leech.exe` from `Leech essai é` with `--time` on a disposable 1,000-byte file. Runs outside pull requests publish the tested ZIP and checksum in the `windows-zip-candidate` artifact. The clean desktop checks below still require separate machines.
 
-Test Windows 10 and 11 x64 separately with a standard account and no developer tools. Start each clean install and upgrade from a fresh snapshot. Use the exact candidate ZIP and its SHA-256 from the release producer. For a published build, use the matching entry in the release's `SHA256SUMS`.
+A restricted `PATH` on a developer PC still exposes installed system runtimes. Test Windows 10 and 11 x64 separately with a standard account and no developer tools. Start each clean install and upgrade from a fresh snapshot. Use the exact candidate ZIP and its SHA-256 from the release producer. For a published build, use the matching entry in the release's `SHA256SUMS`.
 
 1. Record the Windows edition and build, CPU model and x86-64-v3 support. Check the CPU's documented features or the features exposed to the guest on a VM. Skip launch if support is missing or unknown. Record the initial runtime version or absence in 64-bit Windows PowerShell.
 
@@ -16,7 +16,7 @@ Test Windows 10 and 11 x64 separately with a standard account and no developer t
 2. In the download directory, substitute the candidate filename below. Compare the hash with the expected digest and stop on any mismatch. In Explorer, use **Extract All** into a new folder named `Leech essai é` in the user profile.
 
    ```powershell
-   Get-FileHash -Algorithm SHA256 -LiteralPath .\leech-0.1.9-windows-x64.zip
+   Get-FileHash -Algorithm SHA256 -LiteralPath .\leech-0.1.11-windows-x64.zip
    ```
 
 3. From the extracted folder, record the signature status and publisher. The preview is unsigned. Record any Windows warning or block and respect local policy.
