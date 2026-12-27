@@ -38,6 +38,8 @@ jobs:
           git diff --exit-code -- package.lock
           Write-Host 'Excluded on Windows (macOS or Linux only)'
           blood test --list --tag macos,linux
+          # NTFS identity tests require the exact on-disk path, without a short profile alias.
+          $env:TEMP = $env:RUNNER_TEMP
           blood test --skip-tag macos --skip-tag linux
 
   compile:
