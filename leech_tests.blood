@@ -1040,12 +1040,6 @@ test "the compact window keeps search and both map buttons accessible" {
     scene.input_with(mut a, .Down { x: 389.0, y: 22.0 }, draw, test_action)
     scene.input_with(mut a, .Up { x: 389.0, y: 22.0 }, draw, test_action)
     assert !a.flow.open && a.matches_only && a.filters.query == "NODE"
-    if std.os.target_os() == 1 { return }
-    a.act(.Go(1))
-    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
-    scene.input_with(mut a, .Down { x: 62.0, y: 22.0 }, draw, test_action)
-    scene.input_with(mut a, .Up { x: 62.0, y: 22.0 }, draw, test_action)
-    assert a.focus == 0
 }
 
 test "category fill follows relative size even when rows change order" {
@@ -1128,7 +1122,7 @@ test "This Mac clears the 3D file path at the root and inside a folder" {
     let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
     let sh = ui.Window.headless(.Dark)
     // Only macOS reserves 88 points for window controls.
-    let root_x: f32 = if std.os.target_os() == 1 { 220.0 } else { 132.0 }
+    let root_x: f32 = if std.os.target_os() == 1 { 220.0 } else { 62.0 }
     for focus in [0u32, 1u32] {
         if focus != 0 { a.act(.Go(focus)); a.act(.Trace(3)) }
         a.act(.FileLocation)
@@ -1143,6 +1137,13 @@ test "This Mac clears the 3D file path at the root and inside a folder" {
         assert a.flow.pinned == NONE && a.flow.files.len() == 1 && a.filters.size == 1
         a.act(.Trace(3))
         assert a.flow.pinned == 3 && a.flow.layers.len() > 1
+    }
+    if std.os.target_os() != 1 {
+        scene.invalidate()
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        scene.input_with(mut a, .Down { x: 121.0, y: 25.0 }, draw, test_action)
+        scene.input_with(mut a, .Up { x: 121.0, y: 25.0 }, draw, test_action)
+        assert a.focus == 2 && a.flow.pinned == NONE
     }
 }
 
