@@ -56,7 +56,13 @@ fn Scan.list_windows(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut me: Liste
         write_lo: 0, write_hi: 0, size_hi: 0, size_lo: 0, reserved0: 0, reserved1: 0
         file_name: [0u16; 260], alt_file_name: [0u16; 14]
     }
-    let handle = Folder.first(pattern.view_of(), mut data)
+    // FindExInfoBasic skips the unused 8.3 name. Some providers may reject this level.
+    let handle = Folder.first_ex(pattern.view_of(), 1, mut data, 0, 0, 0)
+    if handle == 0xFFFF_FFFF_FFFF_FFFF {
+        let err = Folder.last_error()
+        if err != 50 && err != 87 { me.denied = err != 2; return }
+        handle = Folder.first(pattern.view_of(), mut data)
+    }
     if handle == 0xFFFF_FFFF_FFFF_FFFF { me.denied = Folder.last_error() != 2; return }
     defer { let _ = Folder.close_find(handle) }
     let cargo_kid = NONE
