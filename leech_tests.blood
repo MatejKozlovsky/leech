@@ -461,6 +461,34 @@ test "Finder and copy use the full path and disarm Trash" {
     assert a.copy_path == Option.Some("/x")
 }
 
+test "Windows Copy Path uses the drive, current folder or selection without opening Finder" {
+    if std.os.target_os() != 2 { return }
+    let d = Disk.new("D:/", 0)
+    d.merge(one(0, 1, 0))
+    let b = one(1, NONE, 0)
+    b.add_kid(2, std.bytes.of_str("été 1.zip").view_of(), false, BIG_FILE, 0)
+    b.listed[0].kids_end = 1
+    d.merge(move b)
+    let a = App { place: "D:/", disk: move d, whole: true }
+    a.resize(900.0, 640.0)
+    a.grew(false)
+    let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true, shift: true } }, draw, test_action)
+    assert a.copy_path == Option.Some("D:/")
+    a.act(.Go(1))
+    a.act(.OpenFolder)
+    assert a.jobs.is_empty()
+    a.flow.enabled = true
+    a.act(.ThreeD(true))
+    a.act(.CopyPath)
+    assert a.copy_path == Option.Some("D:/f1")
+    a.act(.FileLocation)
+    a.act(.CopyPath)
+    assert a.copy_path == Option.Some("D:/f1/été 1.zip")
+}
+
 test "one press on Drain only arms it" {
     let a = with_item(.Node)
     a.act(.Drain)
@@ -532,6 +560,8 @@ test "the search field edits and clears the map" {
     w.input_with(mut a, .Commit { text: "NODE" }, draw, test_action)
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
     assert a.filters.query == "NODE" && a.results.len() == 1 && a.matches_only
+    w.input_with(mut a, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, draw, test_action)
+    assert a.copy_path.is_none()
     w.input_with(mut a, .Commit { text: "xyz" }, draw, test_action)
     assert a.results.is_empty() && a.cells.is_empty()
     a.act(.ResetFilters)

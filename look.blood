@@ -59,6 +59,7 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true, opt: true }, .CopyPath)
     } else if std.os.linux() || std.os.target_os() == 2 {
         v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .Browse)
+        if std.os.target_os() == 2 { v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true, shift: true }, .CopyPath) }
     }
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Up)
     v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, .Rescan)
@@ -733,9 +734,9 @@ priv fn card(a: App, d: Disk, node: u32, mut v: ui.View<Msg>, w: f32) {
             let finder = std.os.target_os() == 1
             let points: f32 = if finder && d.is_dir(node) && v.measure_text(size, ui.Font.sized(32.0, SERIF)) > w - 170.0 { 22.0 } else { 32.0 }
             v.text("size", size, font(mut v, points, SERIF, 1.0))
-            if finder {
+            if finder || std.os.target_os() == 2 {
                 v.space()
-                if d.is_dir(node) { v.button_box("open", "Open", .Fixed(48.0), .Fixed(26.0), plain, .OpenFolder) }
+                if finder && d.is_dir(node) { v.button_box("open", "Open", .Fixed(48.0), .Fixed(26.0), plain, .OpenFolder) }
                 v.button_box("copy", "Copy Path", .Fixed(76.0), .Fixed(26.0), plain, .CopyPath)
             }
         }
