@@ -198,21 +198,24 @@ try {
 '@
     $owner = $app.MainWindowHandle
     $window = [Windows.Automation.AutomationElement]::FromHandle($owner)
-    function Wait-LeechElement([string]$Name) {
+    function Wait-LeechElement([string]$Name, [switch]$Gone) {
         $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name)
         $timer = [Diagnostics.Stopwatch]::StartNew()
         do {
             $element = $window.FindFirst('Descendants', $condition)
-            if ($element -and $element.Current.IsEnabled) { return $element }
+            if ($Gone) { if (!$element) { return } }
+            elseif ($element -and $element.Current.IsEnabled) { return $element }
             Start-Sleep -Milliseconds 100
         } while ($timer.Elapsed.TotalSeconds -lt 15 -and !$app.HasExited)
-        throw "Missing Leech control: $Name"
+        throw "Timed out waiting for Leech control '$Name' (gone: $Gone)"
+    }
+    function Invoke-LeechButton([string]$Name) {
+        (Wait-LeechElement $Name).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     }
     $null = Wait-LeechElement 'Rescan'
     $null = Wait-LeechElement '1 KB in Données test'
     foreach ($name in @('This PC', 'Folder…')) {
-        $button = Wait-LeechElement $name
-        $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        Invoke-LeechButton $name
         # The modal picker is an owned popup, not necessarily a desktop UIA child.
         $timer = [Diagnostics.Stopwatch]::StartNew()
         do {
@@ -231,6 +234,18 @@ try {
         $null = Wait-LeechElement 'Home'
         Write-Host "Opened and cancelled $name"
     }
+    # Keep the tiny-folder check above independent of the 3D scene.
+    [IO.File]::WriteAllBytes("$small/clip.mp4", [byte[]]::new(2000000))
+    Invoke-LeechButton 'Rescan'
+    $null = Wait-LeechElement '2 MB in Données test'
+    Invoke-LeechButton '3D'
+    $null = Wait-LeechElement 'Pause'
+    Invoke-LeechButton 'Inspect selected file'
+    $null = Wait-LeechElement 'Show in File Explorer'
+    Invoke-LeechButton 'Flat'
+    Wait-LeechElement 'Pause' -Gone
+    $null = Wait-LeechElement 'clip.mp4'
+    $null = Wait-LeechElement 'Show in File Explorer'
     if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
         throw 'The window did not close normally'
     }
