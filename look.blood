@@ -62,6 +62,7 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
     }
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Up)
     v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, .Rescan)
+    if std.os.target_os() == 2 { v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true, shift: true }, .ScanHere) }
     v.row("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ink(BG, 1.0)) }) }) { mut v =>
         v.col("left", ui.Box { w: .Fixed(mw + PAD), h: .Fill, pad: ui.Insets { left: PAD } }) { mut v =>
             crumbs(a, mut v, mw)
