@@ -1040,6 +1040,12 @@ test "the compact window keeps search and both map buttons accessible" {
     scene.input_with(mut a, .Down { x: 389.0, y: 22.0 }, draw, test_action)
     scene.input_with(mut a, .Up { x: 389.0, y: 22.0 }, draw, test_action)
     assert !a.flow.open && a.matches_only && a.filters.query == "NODE"
+    if std.os.target_os() == 1 { return }
+    a.act(.Go(1))
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Down { x: 62.0, y: 22.0 }, draw, test_action)
+    scene.input_with(mut a, .Up { x: 62.0, y: 22.0 }, draw, test_action)
+    assert a.focus == 0
 }
 
 test "category fill follows relative size even when rows change order" {

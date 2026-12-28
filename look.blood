@@ -19,7 +19,7 @@ priv fn font<M>(mut v: ui.View<M>, size: f32, face: u8, alpha: f32) -> ui.StyleI
     v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(BONE, alpha)) })
 }
 
-@derive(Copy, Eq) priv enum Cut { Middle, Front }
+@derive(Copy, Eq) priv enum Cut { Middle, Front, Crumb }
 
 /// Shortens `s` until it fits into `w` points. Folders next to each other often start alike and
 /// paths end with what matters, so the end always stays.
@@ -30,7 +30,7 @@ priv fn fit<M>(mut v: ui.View<M>, s: str, w: f32, f: ui.Font, cut: Cut) -> str {
     for _ in s.chars() { count += 1 }
     if w <= 0.0 { return "" }
     let room = std.num.min(count, (count.to_f32() * w / full).to_u64())
-    while room >= 5 {
+    while room >= 5 || (cut == .Crumb && room >= 3) {
         let front = if cut == .Front { 0 } else { (room - 1) / 2 }
         let back = room - 1 - front
         let out = ""
@@ -100,7 +100,8 @@ priv fn crumbs(a: App, mut v: ui.View<Msg>, w: f32) {
     v.row("crumbs", ui.Box { h: .Fixed(TOP_H - 48.0), align: .Center, gap: 4.0, pad: ui.Insets { left: buttons } }) { mut v =>
         let locations = std.os.linux() || std.os.target_os() == 2
         let compact = locations && w < 650.0
-        let brand: f32 = if w > 720.0 { 135.0 } else { 94.0 }
+        let mark_only = compact && a.flow.enabled
+        let brand: f32 = if mark_only { 28.0 } else if w > 720.0 { 135.0 } else { 94.0 }
         let trail = w - buttons - 80.0 - (if !a.flow.enabled { 0.0 } else if compact { 98.0 } else { 120.0 }) - (if locations { 210.0 } else { 0.0 }) - brand - 4.0
         v.stack("wordmark", ui.Box { w: .Fixed(brand), h: .Fixed(44.0) }) { mut v =>
             let wide = w > 720.0
@@ -108,7 +109,9 @@ priv fn crumbs(a: App, mut v: ui.View<Msg>, w: f32) {
             if a.flow.enabled {
                 let _ = v.paint_rect(flow_mark(ui.Rect.new(-3.0, 22.0 - s * 0.5, s * 0.94, s), 0.0, 0.0, 0.0, -4.0, 0.0, 0.0, 0.0))
             } else if std.os.target_os() != 1 { windows_drop(mut v, -3.0, 22.0 - s * 0.5, s, 1.0) }
-            let _ = v.paint_text("Leech", ui.PaintText { at: ui.Rect.new(if a.flow.enabled || std.os.target_os() != 1 { s } else { 0.0 }, if wide { 1.0 } else { 7.0 }, brand - s, s + 10.0), color: ink(BONE, 1.0), font: ui.Font.sized(s, SERIF) })
+            if !mark_only {
+                let _ = v.paint_text("Leech", ui.PaintText { at: ui.Rect.new(if a.flow.enabled || std.os.target_os() != 1 { s } else { 0.0 }, if wide { 1.0 } else { 7.0 }, brand - s, s + 10.0), color: ink(BONE, 1.0), font: ui.Font.sized(s, SERIF) })
+            }
         }
         v.row("trail", ui.Box { w: .Fixed(trail), align: .Center, gap: 2.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             path_links(a, mut v, trail)
@@ -193,14 +196,16 @@ priv fn path_links(a: App, mut v: ui.View<Msg>, w: f32) {
     let size: f32 = if w > 400.0 { 15.0 } else { 12.0 }
     let link = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_MEDIUM), color: .Some(ink(BONE, 0.78)), hover_color: .Some(ink(BONE, 1.0)), radius: 6.0, pad: ui.Insets.xy(6.0, 4.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(LIFTED, 1.0)) })
     let here = v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(ink(BONE, 0.95)), pad: ui.Insets.xy(6.0, 4.0) })
-    let visible = std.num.min(chain.len(), std.num.max(if std.os.target_os() != 1 && w < 190.0 { 1u64 } else { 2u64 }, (w / 122.0).to_u64()))
-    let each = (w - 12.0) / visible.to_f32() - (if std.os.target_os() != 1 && visible == 1 { 0.0 } else { 26.0 })
+    let compact = std.os.target_os() != 1 && w < 190.0 && end != 0
+    let visible = std.num.min(chain.len(), std.num.max(2u64, (w / 122.0).to_u64()))
+    let each = if compact { w - 72.0 } else if std.os.target_os() != 1 && visible == 1 { w - 12.0 }
+        else { (w - 12.0) / visible.to_f32() - 26.0 }
     let face = ui.Font.sized(size, ui.FACE_SEMIBOLD)
     let root = if a.whole && std.os.target_os() == 1 { "This Mac" } else if std.os.linux() && a.disk.root == "/" { "Filesystem" } else if a.place == "~" { "~" } else { a.disk.name(0) }
-    v.button_styled("root", if a.whole && !std.os.linux() { root } else { fit(mut v, root, each, face, .Middle) }, link, .Go(0))
+    v.button_styled("root", if compact { "Root" } else if a.whole && !std.os.linux() { root } else { fit(mut v, root, each, face, .Middle) }, link, .Go(0))
     let first = chain.len() - visible + 1
     for i in first..chain.len() {
-        let short = fit(mut v, a.disk.name(chain[i]), each, face, .Middle)
+        let short = fit(mut v, a.disk.name(chain[i]), each, face, if compact { .Crumb } else { .Middle })
         v.text("sep$i", if i > 1 && i == first { "… ›" } else { "›" }, font(mut v, size, ui.FACE_REGULAR, 0.3))
         if chain[i] == a.focus && i + 1 == chain.len() { v.text("here", short, here) }
         else {
