@@ -104,6 +104,14 @@ function Invoke-LeechTest([string]$Arguments, [string]$OutputPath) {
     if (!$process.WaitForExit(60000)) { $process.Kill(); throw "Timeout for $Arguments" }
     if ($process.ExitCode -ne 0) { throw "Leech failed for $Arguments with exit code $($process.ExitCode)" }
 }
+& {
+    $sample = "$sample/loop"
+    Invoke-LeechTest '--time' "$ir/skipped-root.txt"
+    $report = Get-Content "$ir/skipped-root.txt" -Raw
+    if ($report -notmatch '^0 files, 1 nodes, 0 private,' -or $report -notmatch 'Partial scan: 1 folder with skipped entries, 0 with read errors') {
+        throw 'A junction selected as the root must be skipped without reporting an access error'
+    }
+}
 Invoke-LeechTest '--time' "$ir/scan.txt"
 $result = Get-Content "$ir/scan.txt" -Raw
 Write-Host $result
