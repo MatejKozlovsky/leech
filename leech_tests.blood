@@ -641,6 +641,11 @@ test "worktrees and their caches are separate scopes, Git checks are read only" 
 
 test "GitHub matches the exact commit and refuses other hosts" {
     assert github_slug("git@github.com:org/repo.git") == Option.Some("org/repo")
+    assert github_slug("https://github.com/org/repo/") == Option.Some("org/repo")
+    assert github_slug("https://github.com/org/repo.git/") == Option.Some("org/repo")
+    assert github_slug("https://github.com/org/").is_none()
+    assert github_slug("https://github.com/org/repo//").is_none()
+    assert github_slug("https://github.com/org/repo/extra/").is_none()
     assert github_slug("https://github.com/../repo").is_none()
     assert github_slug("https://other.invalid/org/repo").is_none()
     assert pr_status("abc\tmerged\t12", "def") == "No exact PR head"
