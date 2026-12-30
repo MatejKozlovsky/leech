@@ -55,8 +55,9 @@ priv fn has_remote(remotes: str, name: str) -> bool {
 fn github_slug(url: str) -> Option<str> {
     for prefix in ["https://github.com/", "git@github.com:", "ssh://git@github.com/"] {
         if !url.starts_with(prefix) { continue }
-        let end = if url.ends_with(".git") { url.len() - 4 } else { url.len() }
-        let slug = url[prefix.len()..end].clone()
+        let path = url[prefix.len()..url.len()].clone()
+        let repo = path.strip_suffix("/") ?? path
+        let slug = repo.strip_suffix(".git") ?? repo
         let parts = slug.split("/")
         if parts.len() != 2 { return .None }
         for part in parts {
