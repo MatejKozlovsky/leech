@@ -131,6 +131,8 @@ The Windows preview includes the live map, the 3D view, search, filters, worktre
 
 Use **Copy Path** (`Ctrl+Shift+C`) to copy the full path of the item in the inspector. From the 3D file list, choose **Inspect selected file** first. With the inspector closed, the shortcut copies the current folder’s path.
 
+On fixed local drives, Leech checks that `CACHEDIR.TAG` is a regular file starting with the exact 43-byte signature. Ordinary scans do not collect NTFS cache identities. A tag never authorizes cleanup. Incomplete caches and caches containing Git checkouts, linked worktrees or bare repositories are excluded.
+
 For an unprotected, tagged cache already in the scan, a local Cargo project’s `build.target-dir` can identify a direct child of the project or its parent as a Rust build. Names must match exactly. The directory may be shared. Leech does not follow the configured path or infer past environment or command-line overrides.
 
 ## Explore your disk
