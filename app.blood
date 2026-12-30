@@ -546,10 +546,11 @@ pub fn App.act(mut a: App, msg: Msg) {
             a.jobs.push(a.disk.trash_job(it.node))
         }
         .OpenFolder | .CopyPath => {
-            if std.os.target_os() != 1 { return }
+            let finder = std.os.target_os() == 1
+            if !finder && !(std.os.target_os() == 2 && msg is .CopyPath) { return }
             let node = a.picked ?? a.focus
             a.armed = false
-            let path = if a.whole && node == 0 { "/" } else { a.disk.path(node) }
+            let path = if finder && a.whole && node == 0 { "/" } else { a.disk.path(node) }
             if msg is .CopyPath { a.copy_path = .Some(move path) }
             else if a.disk.is_dir(node) { a.jobs.push(.OpenFolder { path: move path }) }
         }
