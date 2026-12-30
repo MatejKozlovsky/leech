@@ -100,9 +100,17 @@ $null = New-Item -Type Directory -Force -Path "$sample/valid/target", "$sample/o
 [IO.File]::WriteAllText("$sample/ordinary/target/unit.o", 'no')
 New-Item -Type Junction -Path "$sample/loop" -Target $sample | Out-Null
 function Invoke-LeechTest([string]$Arguments, [string]$OutputPath) {
-    $process = Start-Process $exe -ArgumentList "`"$sample`" $Arguments" -PassThru -RedirectStandardOutput $OutputPath
-    if (!$process.WaitForExit(60000)) { $process.Kill(); throw "Timeout for $Arguments" }
+    $process = Start-Process $exe -ArgumentList "`"$sample`" $Arguments" -WindowStyle Hidden -PassThru -RedirectStandardOutput $OutputPath
+    if (!$process.WaitForExit(60000)) { $process.Kill(); $process.WaitForExit(); throw "Timeout for $Arguments" }
     if ($process.ExitCode -ne 0) { throw "Leech failed for $Arguments with exit code $($process.ExitCode)" }
+}
+& {
+    $sample = "$sample/loop"
+    Invoke-LeechTest '--time' "$ir/skipped-root.txt"
+    $report = Get-Content "$ir/skipped-root.txt" -Raw
+    if ($report -notmatch '^0 files, 1 nodes, 0 private,' -or $report -notmatch 'Partial scan: 1 folder with skipped entries, 0 with read errors') {
+        throw 'A junction selected as the root must be skipped without reporting an access error'
+    }
 }
 Invoke-LeechTest '--time' "$ir/scan.txt"
 $result = Get-Content "$ir/scan.txt" -Raw
@@ -123,6 +131,12 @@ if ($partial -match '(?m)^.*\tnode_modules\s*$' -or $partial -notmatch '(?m)^\s*
 }
 if ($partial -notmatch '1 linked worktrees') { throw 'Worktree not recognized' }
 if ($partial -notmatch 'Partial scan: 2 folders with skipped entries, 0 with read errors') { throw 'Missing skipped folders' }
+Invoke-LeechTest '--time --recheck' "$ir/partial-recheck.txt"
+$review = Get-Content "$ir/partial-recheck.txt" -Raw
+if ($review -match '(?m)^.*\tnode_modules\s*$' -or $review -notmatch 'Cache recheck: 1 of 1 matched the scan\. Cleanup disabled\.' -or
+    (Get-Item -LiteralPath "$modules/bundle.js").Length -ne 2000000 -or !(Test-Path -LiteralPath "$modules/package/opaque")) {
+    throw 'Recheck must skip the incomplete cache, preserve its contents and match the unaffected Rust build'
+}
 # Cargo aliases belong to the containing directory, not to the volume or the scan root.
 & {
     $sample = Join-Path $ir ("leech-cargo-case-" + [guid]::NewGuid())
@@ -138,6 +152,44 @@ if ($partial -notmatch 'Partial scan: 2 folders with skipped entries, 0 with rea
     if (![IO.File]::Exists("$sample/manifest/Cargo.toml") -or ![IO.Directory]::Exists("$sample/output/target")) { throw 'This smoke needs an ordinary case-insensitive directory' }
     Invoke-LeechTest '--time' "$ir/cargo-case.txt"
     if ((Get-Content "$ir/cargo-case.txt" -Raw) -notmatch '(?m)^\s*15 B\t4\tRust builds\s*$') { throw 'Cargo name case or manifest type changed the scan totals' }
+}
+
+# A tag must be a regular file with the exact prefix. Invalid entries still count as files and bytes.
+& {
+    $sample = Join-Path $ir ("leech-tags-" + [guid]::NewGuid())
+    $tag = 'Signature: 8a477f597d28d172789f06886806bc55'
+    foreach ($dir in 'good','short','wrong/target','folder/CACHEDIR.TAG','cargo/target',
+                     'plain/sub/.GiT','linked/sub','bare/sub/Refs','bare/sub/OBJECTS') {
+        $null = New-Item -ItemType Directory -Force -Path "$sample/$dir"
+    }
+    # Neither a tag nor a familiar cache name overrides a nested Git repository.
+    foreach ($dir in 'plain','linked','bare') { [IO.File]::WriteAllText("$sample/$dir/CACHEDIR.TAG", $tag) }
+    [IO.File]::WriteAllText("$sample/linked/sub/.git", 'gitdir: C:\example\.git\worktrees\feature')
+    [IO.File]::WriteAllText("$sample/bare/sub/head", 'ref: refs/heads/main')
+    [IO.File]::WriteAllText("$sample/good/CACHEDIR.TAG", "$tag#")
+    [IO.File]::WriteAllText("$sample/short/CACHEDIR.TAG", $tag.Substring(0, 42))
+    [IO.File]::WriteAllText("$sample/wrong/target/CACHEDIR.TAG", $tag.Substring(0, 42) + '0')
+    [IO.File]::WriteAllText("$sample/folder/x", 'x')
+    [IO.File]::WriteAllText("$sample/cargo/Cargo.toml", '')
+    [IO.File]::WriteAllText("$sample/cargo/target/CACHEDIR.TAG", 'x')
+    Invoke-LeechTest '--time' "$ir/tags.txt"
+    $out = Get-Content "$ir/tags.txt" -Raw
+    $inventory = '^11 files, \d+ nodes, 0 private, 321 B, '
+    if ($out -notmatch ($inventory + '45 B bloat in 2 items') -or $out -notmatch '1 linked worktrees' -or
+        $out -notmatch '(?m)^\s*44 B\t1\tApp caches\s*$' -or $out -notmatch '(?m)^\s*1 B\t1\tRust builds\s*$') {
+        throw 'Bad cache tag classification or inventory'
+    }
+    Invoke-LeechTest '--time --recheck' "$ir/recheck.txt"
+    if ($out -match 'Cache recheck' -or (Get-Content "$ir/recheck.txt" -Raw) -notmatch 'Cache recheck: 2 of 2 matched the scan\. Cleanup disabled\.') {
+        throw 'Expected a read-only recheck of the two eligible caches only when requested'
+    }
+    $lock = [IO.File]::Open("$sample/good/CACHEDIR.TAG", 'Open', 'Read', 'None')
+    try {
+        Invoke-LeechTest '--time' "$ir/locked-tag.txt"
+        if ((Get-Content "$ir/locked-tag.txt" -Raw) -notmatch ($inventory + '1 B bloat in 1 items')) {
+            throw 'A locked tag must not identify a cache or change the inventory'
+        }
+    } finally { $lock.Dispose() }
 }
 
 # A shared target only changes the label of an existing tagged cache.
@@ -157,13 +209,13 @@ if ($partial -notmatch 'Partial scan: 2 folders with skipped entries, 0 with rea
         [IO.File]::WriteAllBytes("$sample/$($b[0])", [byte[]]::new($b[1]))
     }
     foreach ($case in @(
-        @('', '', 'configured.txt', '54 B\t2', '189 B\t5', 'Configured target not identified'),
-        @('project/.cargo/config', '[build', 'shared.txt', '54 B\t2', '189 B\t5', 'Shared target must remain identified by another valid project'),
-        @('other-project/.cargo/config', '[build', 'legacy.txt', '1 B\t1', '242 B\t6', 'Ambiguous or invalid declaration must keep both original categories'),
-        @('project/.cargo/config', "build.target-dir = '../bad-dir'", 'protected-cargo.txt', '1 B\t1', '242 B\t6', 'Invalid or protected cache bad-dir reclassified as a Rust build'),
-        @('project/.cargo/config', "build.target-dir = '../bad-empty'", 'protected-cargo.txt', '1 B\t1', '242 B\t6', 'Invalid or protected cache bad-empty reclassified as a Rust build'),
-        @('project/.cargo/config', "build.target-dir = '../bad-sig'", 'protected-cargo.txt', '1 B\t1', '242 B\t6', 'Invalid or protected cache bad-sig reclassified as a Rust build'),
-        @('project/.cargo/config', "build.target-dir = '../AppData'", 'protected-cargo.txt', '1 B\t1', '242 B\t6', 'Invalid or protected cache AppData reclassified as a Rust build')
+        @('', '', 'configured.txt', '54 B\t2', '116 B\t2', 'Configured target not identified'),
+        @('project/.cargo/config', '[build', 'shared.txt', '54 B\t2', '116 B\t2', 'Shared target must remain identified by another valid project'),
+        @('other-project/.cargo/config', '[build', 'legacy.txt', '1 B\t1', '169 B\t3', 'Ambiguous or invalid declaration must keep both original categories'),
+        @('project/.cargo/config', "build.target-dir = '../bad-dir'", 'protected-cargo.txt', '1 B\t1', '169 B\t3', 'Invalid or protected cache bad-dir reclassified as a Rust build'),
+        @('project/.cargo/config', "build.target-dir = '../bad-empty'", 'protected-cargo.txt', '1 B\t1', '169 B\t3', 'Invalid or protected cache bad-empty reclassified as a Rust build'),
+        @('project/.cargo/config', "build.target-dir = '../bad-sig'", 'protected-cargo.txt', '1 B\t1', '169 B\t3', 'Invalid or protected cache bad-sig reclassified as a Rust build'),
+        @('project/.cargo/config', "build.target-dir = '../AppData'", 'protected-cargo.txt', '1 B\t1', '169 B\t3', 'Invalid or protected cache AppData reclassified as a Rust build')
     )) {
         if ($case[0]) { [IO.File]::WriteAllText("$sample/$($case[0])", $case[1]) }
         Invoke-LeechTest '--time' "$ir/$($case[2])"
@@ -175,11 +227,16 @@ if ($partial -notmatch 'Partial scan: 2 folders with skipped entries, 0 with rea
 # Use the software Direct3D adapter on runners without a physical GPU.
 $env:BLOOD_UI_FORCE_WARP = '1'
 [IO.File]::WriteAllBytes("$sample/video.bin", [byte[]]::new(3000000))
-Invoke-LeechTest '--render 2 2.03 10 120' "$ir/frame.bgra"
-if ((Get-Item "$ir/frame.bgra").Length -lt 1440*900*4) { throw 'Missing offscreen frame' }
-# A scripted scene exits with 6 unless the vessel, halo and cutaway shaders all registered.
-Invoke-LeechTest '--render 3 3.03 10 180 flow' "$ir/flow.bgra"
-if ((Get-Item "$ir/flow.bgra").Length -lt 1440*900*4) { throw 'Missing 3D frame' }
+& {
+    $sample = Join-Path $ir "cutaway-$([guid]::NewGuid())"
+    $null = New-Item -ItemType Directory -Force -Path "$sample/project/assets", "$sample/archive"
+    [IO.File]::WriteAllBytes("$sample/project/assets/clip.mp4", [byte[]]::new(12MB))
+    [IO.File]::WriteAllBytes("$sample/archive/backup.zip", [byte[]]::new(4MB))
+    # The tiny scan plays at 100x. The cutaway opens 55 frames after the scan and unfolds over about 50 more.
+    Invoke-LeechTest '--render 0.75 0.77 100 45' "$ir/frame.bgra"
+    Invoke-LeechTest '--render 2.25 2.27 100 135 flow' "$ir/flow.bgra"
+    & "$PSScriptRoot/windows-frames.ps1" "$ir/frame.bgra" "$ir/flow.bgra"
+}
 
 # A folder with one small file has no moving tiles to trigger a final redraw.
 $small = (New-Item -ItemType Directory -Path "$sample/Données test").FullName
@@ -198,21 +255,24 @@ try {
 '@
     $owner = $app.MainWindowHandle
     $window = [Windows.Automation.AutomationElement]::FromHandle($owner)
-    function Wait-LeechElement([string]$Name) {
+    function Wait-LeechElement([string]$Name, [switch]$Gone) {
         $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name)
         $timer = [Diagnostics.Stopwatch]::StartNew()
         do {
             $element = $window.FindFirst('Descendants', $condition)
-            if ($element -and $element.Current.IsEnabled) { return $element }
+            if ($Gone) { if (!$element) { return } }
+            elseif ($element -and $element.Current.IsEnabled) { return $element }
             Start-Sleep -Milliseconds 100
         } while ($timer.Elapsed.TotalSeconds -lt 15 -and !$app.HasExited)
-        throw "Missing Leech control: $Name"
+        throw "Timed out waiting for Leech control '$Name' (gone: $Gone)"
+    }
+    function Invoke-LeechButton([string]$Name) {
+        (Wait-LeechElement $Name).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
     }
     $null = Wait-LeechElement 'Rescan'
     $null = Wait-LeechElement '1 KB in Données test'
     foreach ($name in @('This PC', 'Folder…')) {
-        $button = Wait-LeechElement $name
-        $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        Invoke-LeechButton $name
         # The modal picker is an owned popup, not necessarily a desktop UIA child.
         $timer = [Diagnostics.Stopwatch]::StartNew()
         do {
@@ -231,6 +291,18 @@ try {
         $null = Wait-LeechElement 'Home'
         Write-Host "Opened and cancelled $name"
     }
+    # Keep the tiny-folder check above independent of the 3D scene.
+    [IO.File]::WriteAllBytes("$small/clip.mp4", [byte[]]::new(2000000))
+    Invoke-LeechButton 'Rescan'
+    $null = Wait-LeechElement '2 MB in Données test'
+    Invoke-LeechButton '3D'
+    $null = Wait-LeechElement 'Pause'
+    Invoke-LeechButton 'Inspect selected file'
+    $null = Wait-LeechElement 'Show in File Explorer'
+    Invoke-LeechButton 'Flat'
+    Wait-LeechElement 'Pause' -Gone
+    $null = Wait-LeechElement 'clip.mp4'
+    $null = Wait-LeechElement 'Show in File Explorer'
     if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
         throw 'The window did not close normally'
     }
@@ -261,6 +333,12 @@ $null = New-Item -ItemType Directory -Path "$sample/refs", "$sample/objects", "$
 [IO.File]::WriteAllText("$sample/target/file", 'x')
 Invoke-LeechTest '--time' "$ir/bare.txt"
 if ((Get-Content "$ir/bare.txt" -Raw) -notmatch '^3 files, [^\r\n]*0 B bloat in 0 items') { throw 'Expected a protected bare repository' }
+
+# A skipped Git marker still protects the repository. Never follow its target.
+Rename-Item -LiteralPath "$sample/objects" -NewName 'store'
+$null = New-Item -Type Junction -Path "$sample/objects" -Target $sample
+Invoke-LeechTest '--time' "$ir/bare-link.txt"
+if ((Get-Content "$ir/bare-link.txt" -Raw) -notmatch '^3 files, [^\r\n]*0 B bloat in 0 items') { throw 'A junction hid a bare repository' }
 
 # A protected ancestor must still block a direct scan, even with different casing.
 foreach ($path in @('AppData/LibraryClients', 'aPpDaTa/libraryClients', 'lIBRary/client', 'Example.APP/client')) {

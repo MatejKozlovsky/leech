@@ -24,7 +24,7 @@ pub enum Done { Checked { node: u32, review: Review }, Trashed { node: u32, prob
     ToggleFolder(u32), ToggleItem(u32), ClearBulk, ReviewBulk, MoveBulk, FileLocation, ReviewList, ThreeD(bool), Replay, Pause, Detail, Large, Trace(u32), Release { x: f32, y: f32 },
     Trees(bool), CheckTree(bool), Search(str), Size(u64), StirCategory { kind: Kind, x: f32 }, Category(Kind), ResetFilters, Layout(bool), Sort, Page(bool), Locate,
     Hover { x: f32, y: f32 }, Leave, Press { x: f32, y: f32, gesture: Gesture }, Go(u32), Up, Age(u64), Pick(u32), Drain, Reveal, OpenFolder, CopyPath, Rescan,
-    Browse, Home, Volumes, MountAt(u64), DismissNavigation
+    Browse, ScanHere, Home, Volumes, MountAt(u64), DismissNavigation
 }
 
 /// The size of the whole volume and what is free on it, in bytes. Zero when unknown.
@@ -337,7 +337,7 @@ pub fn App.act(mut a: App, msg: Msg) {
         }
     }
     match msg {
-        .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation => { a.navigate(msg); return }
+        .Browse | .ScanHere | .Home | .Volumes | .MountAt(_) | .DismissNavigation => { a.navigate(msg); return }
         .Up if a.volumes.is_some() => { a.volumes = .None; return }
         .Drain | .MoveBulk | .CheckTree(_) | .Rescan if a.navigating => return
         _ => {}
@@ -546,10 +546,11 @@ pub fn App.act(mut a: App, msg: Msg) {
             a.jobs.push(a.disk.trash_job(it.node))
         }
         .OpenFolder | .CopyPath => {
-            if std.os.target_os() != 1 { return }
+            let finder = std.os.target_os() == 1
+            if !finder && !(std.os.target_os() == 2 && msg is .CopyPath) { return }
             let node = a.picked ?? a.focus
             a.armed = false
-            let path = if a.whole && node == 0 { "/" } else { a.disk.path(node) }
+            let path = if finder && a.whole && node == 0 { "/" } else { a.disk.path(node) }
             if msg is .CopyPath { a.copy_path = .Some(move path) }
             else if a.disk.is_dir(node) { a.jobs.push(.OpenFolder { path: move path }) }
         }
@@ -563,7 +564,7 @@ pub fn App.act(mut a: App, msg: Msg) {
             if std.os.target_os() == 2 { a.navigate(msg) }
             else { a.start_scan(a.disk.root.clone(), a.disk.now) }
         }
-        .Browse | .Home | .Volumes | .MountAt(_) | .DismissNavigation => {}
+        .Browse | .ScanHere | .Home | .Volumes | .MountAt(_) | .DismissNavigation => {}
     }
 }
 
@@ -574,6 +575,10 @@ fn App.navigate(mut a: App, msg: Msg) {
     if a.navigating || (a.busy && !a.reading) { return }
     match msg {
         .Rescan => a.jobs.push(.Navigate { path: a.disk.root.clone(), mount: .None })
+        .ScanHere => {
+            if std.os.target_os() != 2 || a.busy || a.focus == 0 || a.flow.open { return }
+            a.jobs.push(.Navigate { path: a.disk.path(a.focus), mount: .None })
+        }
         .Browse => {
             let path = a.disk.path(a.focus)
             a.jobs.push(.Browse { path: if path.contains("�") { a.disk.root.clone() } else { move path } })

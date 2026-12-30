@@ -7,9 +7,13 @@ on:
       - package.lock
       - tools/windows.ps1
       - packaging/Leech.ico
+      - tools/windows-frames.ps1
       - packaging/folder_windows.c
+      - tools/windows-benchmark.ps1
       - packaging/material_windows.c
       - tools/blood-ui-windows-materials.patch
+      - tools/windows-zip.ps1
+      - docs/windows-zip.md
       - .github/workflows/windows.yml
   pull_request:
     paths: *windows_paths
@@ -38,6 +42,8 @@ jobs:
           git diff --exit-code -- package.lock
           Write-Host 'Excluded on Windows (macOS or Linux only)'
           blood test --list --tag macos,linux
+          # NTFS identity tests require the exact on-disk path, without a short profile alias.
+          $env:TEMP = $env:RUNNER_TEMP
           blood test --skip-tag macos --skip-tag linux
 
   compile:
@@ -81,6 +87,9 @@ jobs:
       - name: Link and test Leech on Windows x64
         shell: pwsh
         run: ./tools/windows.ps1
+      - name: Check the scan benchmark on small fixtures
+        shell: pwsh
+        run: ./tools/windows-benchmark.ps1 -Baseline ./dist/Leech.exe -Candidate ./dist/Leech.exe -Files 100 -Samples 1 -Smoke
       - uses: actions/upload-artifact@v7.0.2
         if: github.event_name != 'pull_request'
         with:
@@ -88,8 +97,19 @@ jobs:
           path: dist/
           if-no-files-found: error
       - uses: actions/upload-artifact@v7.0.2
-        if: github.event_name != 'pull_request'
+        if: failure() || github.event_name != 'pull_request'
         with:
           name: windows-test-frame
-          path: ir-win/frame.bgra
+          path: |
+            ir-win/frame.bgra
+            ir-win/flow.bgra
           retention-days: 1
+      - name: Check the Windows ZIP candidate
+        shell: pwsh
+        run: ./tools/windows-zip.ps1 dist "$env:RUNNER_TEMP/leech-zip"
+      - uses: actions/upload-artifact@v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: windows-zip-candidate
+          path: ${{ runner.temp }}/leech-zip/candidate/
+          if-no-files-found: error

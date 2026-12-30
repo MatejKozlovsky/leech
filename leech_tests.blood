@@ -296,9 +296,14 @@ priv fn put(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 priv fn read_disk(root: str) -> Disk needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock } {
+    read_disk_mode(root, false)
+}
+
+priv fn read_disk_mode(root: str, review: bool) -> Disk needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock } {
     let d = Disk.new(root, seconds_now())
     d.nodes[0].role = PROJECT // The test folder is in a hidden folder, which normally holds no projects.
     let scan = Scan.new()
+    scan.win_review = review
     defer (move scan).close()
     scope {
         let reader = fork { scan.run(root) }
@@ -461,6 +466,34 @@ test "Finder and copy use the full path and disarm Trash" {
     assert a.copy_path == Option.Some("/x")
 }
 
+test "Windows Copy Path uses the drive, current folder or selection without opening Finder" {
+    if std.os.target_os() != 2 { return }
+    let d = Disk.new("D:/", 0)
+    d.merge(one(0, 1, 0))
+    let b = one(1, NONE, 0)
+    b.add_kid(2, std.bytes.of_str("été 1.zip").view_of(), false, BIG_FILE, 0)
+    b.listed[0].kids_end = 1
+    d.merge(move b)
+    let a = App { place: "D:/", disk: move d, whole: true }
+    a.resize(900.0, 640.0)
+    a.grew(false)
+    let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
+    let sh = ui.Window.headless(.Dark)
+    let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+    scene.input_with(mut a, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true, shift: true } }, draw, test_action)
+    assert a.copy_path == Option.Some("D:/")
+    a.act(.Go(1))
+    a.act(.OpenFolder)
+    assert a.jobs.is_empty()
+    a.flow.enabled = true
+    a.act(.ThreeD(true))
+    a.act(.CopyPath)
+    assert a.copy_path == Option.Some("D:/f1")
+    a.act(.FileLocation)
+    a.act(.CopyPath)
+    assert a.copy_path == Option.Some("D:/f1/été 1.zip")
+}
+
 test "one press on Drain only arms it" {
     let a = with_item(.Node)
     a.act(.Drain)
@@ -532,6 +565,8 @@ test "the search field edits and clears the map" {
     w.input_with(mut a, .Commit { text: "NODE" }, draw, test_action)
     let _ = w.step_with(a, mut sh, ui.OutlineText {}, draw)
     assert a.filters.query == "NODE" && a.results.len() == 1 && a.matches_only
+    w.input_with(mut a, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, draw, test_action)
+    assert a.copy_path.is_none()
     w.input_with(mut a, .Commit { text: "xyz" }, draw, test_action)
     assert a.results.is_empty() && a.cells.is_empty()
     a.act(.ResetFilters)
@@ -641,6 +676,11 @@ test "worktrees and their caches are separate scopes, Git checks are read only" 
 
 test "GitHub matches the exact commit and refuses other hosts" {
     assert github_slug("git@github.com:org/repo.git") == Option.Some("org/repo")
+    assert github_slug("https://github.com/org/repo/") == Option.Some("org/repo")
+    assert github_slug("https://github.com/org/repo.git/") == Option.Some("org/repo")
+    assert github_slug("https://github.com/org/").is_none()
+    assert github_slug("https://github.com/org/repo//").is_none()
+    assert github_slug("https://github.com/org/repo/extra/").is_none()
     assert github_slug("https://github.com/../repo").is_none()
     assert github_slug("https://other.invalid/org/repo").is_none()
     assert pr_status("abc\tmerged\t12", "def") == "No exact PR head"
@@ -964,6 +1004,31 @@ test "the pointer stirs the liquid under it without a click and the waves settle
     assert a.cells[0].stir == 0.0 && !a.advance(1.0 / 60.0)
 }
 
+priv fn path_disk() -> Disk {
+    let d = Disk.new("/x", 0)
+    let b0 = Batch.new()
+    b0.add_kid(1, std.bytes.of_str("a").view_of(), true, 0, 0)
+    b0.add_kid(5, std.bytes.of_str("r.bin").view_of(), false, 5_000_000, 0)
+    b0.listed.push(Listed { id: 0, loose: 0, files: 1, newest: 0, marks: 0, kids_at: 0, kids_end: 2, links_at: 0 })
+    d.merge(move b0)
+    let b1 = Batch.new()
+    b1.add_kid(2, std.bytes.of_str("b").view_of(), true, 0, 0)
+    b1.add_kid(6, std.bytes.of_str("mid.bin").view_of(), false, 15_000_000, 0)
+    b1.listed.push(Listed { id: 1, loose: 0, files: 1, newest: 0, marks: 0, kids_at: 0, kids_end: 2, links_at: 0 })
+    d.merge(move b1)
+    let b2 = Batch.new()
+    b2.add_kid(3, std.bytes.of_str("c").view_of(), true, 0, 0)
+    b2.add_kid(7, std.bytes.of_str("bfile.bin").view_of(), false, 12_000_000, 0)
+    b2.listed.push(Listed { id: 2, loose: 0, files: 1, newest: 0, marks: 0, kids_at: 0, kids_end: 2, links_at: 0 })
+    d.merge(move b2)
+    let b3 = Batch.new()
+    b3.add_kid(4, std.bytes.of_str("big.bin").view_of(), false, 10_000_000, 0)
+    b3.listed.push(Listed { id: 3, loose: 0, files: 1, newest: 0, marks: 0, kids_at: 0, kids_end: 1, links_at: 0 })
+    d.merge(move b3)
+    d.finish()
+    d
+}
+
 test "the cutaway projects and picks the same folder and folds back" {
     let a = App { disk: Disk.new("/x", 0), place: "/x" }
     a.disk.merge(one(0, 1, 0))
@@ -975,12 +1040,115 @@ test "the cutaway projects and picks the same folder and folds back" {
     a.act(.ThreeD(true))
     for _ in 0..60u64 { let _ = a.advance(0.02) }
     assert a.flow.layers.len() == 2
-    let m = a.plane(1)
-    let (x, y) = m.point(a.flow.layers[1].anchor, a.map_rect())
+    let (x, y) = a.plane(1).point(a.flow.layers[1].anchor, a.map_rect())
     assert a.flow_hit(x, y) == Option.Some(2u32)
+    a.act(.Press { x, y, gesture: .Select })
+    a.act(.Hover { x: x - 160.0, y })
+    assert a.flow_hit(x, y) == Option.Some(2u32)
+    a.act(.Release { x, y })
+    assert a.flow.turn < 0.0 && a.picked.is_none()
+
+    a.resize(900.0, 640.0)
+    let (u, v) = a.plane(1).point(a.flow.layers[1].anchor, a.map_rect())
+    a.act(.Hover { x: u, y: v })
+    assert a.hover == Option.Some(2u32)
+    a.act(.Press { x: u, y: v, gesture: .Select })
+    a.act(.Release { x: u, y: v })
+    assert a.picked == Option.Some(2u32) && a.focus == 0
+    a.act(.Press { x: u, y: v, gesture: .Open })
+    a.act(.Release { x: u, y: v })
+    assert a.focus == 2 && a.picked.is_none()
+    a.act(.Up)
+    assert a.focus == 1 && a.flow.open
     a.act(.ThreeD(false))
     for _ in 0..60u64 { let _ = a.advance(0.02) }
     assert a.flow.spread == 0.0 && a.flow.layers.is_empty()
+    let r = a.cells[0].at
+    a.act(.Press { x: r.x + 5.0, y: r.y + 5.0, gesture: .Select })
+    assert a.picked == Option.Some(2u32)
+}
+
+test "the cutaway stacks every folder on the path beyond three levels" {
+    let a = App { disk: Disk.new("/x", 0), place: "/x" }
+    for i in 0..5u32 { a.disk.merge(one(i, i + 1, 1_000_000)) }
+    let b = Batch.new()
+    b.add_kid(6, std.bytes.of_str("big.deb").view_of(), false, 9_000_000, 0)
+    b.listed.push(Listed { id: 5, loose: 0, files: 1, newest: 0, marks: 0, kids_at: 0, kids_end: 1, links_at: 0 })
+    a.disk.merge(move b)
+    a.resize(900.0, 640.0)
+    a.grew(false)
+    a.flow.enabled = true
+    a.act(.ThreeD(true))
+    for _ in 0..60u64 { let _ = a.advance(0.02) }
+    assert a.flow.layers.len() == 6
+    for i in 0..6u64 { assert a.flow.layers[i].root == i.to_u32() && a.flow.layers[i].level == i + 1 }
+    let m0 = a.plane(0)
+    let m5 = a.plane(5)
+    assert m0.at.h > 0.0 && m5.at.h > 0.0 && m0.at.y > m5.at.y
+}
+
+test "3D from an opened folder stacks the levels from the scanned root down" {
+    let a = App { disk: path_disk(), place: "/x" }
+    a.resize(1280.0, 800.0)
+    a.grew(false)
+    a.flow.enabled = true
+    a.act(.Go(3))
+    a.act(.ThreeD(true))
+    assert a.flow.layers.len() == 4
+    for i in 0..4u64 {
+        assert a.flow.layers[i].root == i.to_u32()
+        assert a.flow.layers[i].level == i + 1
+        assert a.flow.layers[i].branch == (i + 1).to_u32()
+    }
+}
+
+/// A chain of `depth` nested folders below the root, each with loose small files, ending in a file.
+priv fn deep_chain(depth: u32) -> Disk {
+    let d = Disk.new("/x", 0)
+    for i in 0..depth { d.merge(one(i, i + 1, 1_000_000)) }
+    let b = Batch.new()
+    b.add_kid(depth + 1, std.bytes.of_str("leaf.bin").view_of(), false, 9_000_000, 0)
+    b.listed.push(Listed { id: depth, loose: 0, files: 1, newest: 0, marks: 0, kids_at: 0, kids_end: 1, links_at: 0 })
+    d.merge(move b)
+    d.finish()
+    d
+}
+
+test "a focus below the layer cap keeps its plane, level tag and click target" {
+    let a = App { disk: deep_chain(27), place: "/x" }
+    a.resize(900.0, 640.0)
+    a.grew(false)
+    a.flow.enabled = true
+    a.act(.Go(27))
+    a.act(.ThreeD(true))
+    for _ in 0..60u64 { let _ = a.advance(0.02) }
+    assert a.focus == 27u32 && a.flow.layers.len() == MAX_LAYERS
+    // The capped stack keeps the 23 nearest ancestors and ends at the focused folder.
+    for i in 0..MAX_LAYERS {
+        assert a.flow.layers[i].root == (i + 4).to_u32()
+        assert a.flow.layers[i].level == i + 5
+        assert a.flow.layers[i].branch == (i + 5).to_u32()
+        if i + 1 < MAX_LAYERS { assert a.flow.layers[i].branch == a.flow.layers[i + 1].root }
+    }
+    // LEVEL tags keep the level from the scanned root even though the root plane is cut off.
+    assert level_tag(a.flow.layers[0].level) == "LEVEL 05"
+    assert a.disk.name(a.flow.layers[0].root) == "f4"
+    assert level_tag(a.flow.layers[9].level) == "LEVEL 14"
+    assert level_tag(a.flow.layers[23].level) == "LEVEL 28"
+    assert a.flow.layers[23].root == a.focus && a.disk.name(a.focus) == "f27"
+    // The focused folder has a plane of its own inside the map at the minimum window size.
+    let m = a.plane(23)
+    let full = a.map_rect()
+    assert m.at.h > 0.0 && m.at.w > 0.0
+    assert m.at.x >= full.x && m.at.y >= full.y && m.at.x + m.at.w <= full.x + full.w && m.at.y + m.at.h <= full.y + full.h
+    // With the detail tiles off, a click on the plane above selects the focused folder.
+    a.act(.Detail)
+    assert !a.flow.detail
+    let (x, y) = a.plane(22).point(a.flow.layers[22].anchor, full)
+    assert a.flow_hit(x, y) == Option.Some(27u32)
+    a.act(.Press { x, y, gesture: .Select })
+    a.act(.Release { x, y })
+    assert a.picked == Option.Some(27u32)
 }
 
 test "the file trace respects cleanup filters and never arms a deletion" {
@@ -1122,7 +1290,7 @@ test "This Mac clears the 3D file path at the root and inside a folder" {
     let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
     let sh = ui.Window.headless(.Dark)
     // Only macOS reserves 88 points for window controls.
-    let root_x: f32 = if std.os.target_os() == 1 { 220.0 } else { 132.0 }
+    let root_x: f32 = if std.os.target_os() == 1 { 220.0 } else { 62.0 }
     for focus in [0u32, 1u32] {
         if focus != 0 { a.act(.Go(focus)); a.act(.Trace(3)) }
         a.act(.FileLocation)
@@ -1137,6 +1305,13 @@ test "This Mac clears the 3D file path at the root and inside a folder" {
         assert a.flow.pinned == NONE && a.flow.files.len() == 1 && a.filters.size == 1
         a.act(.Trace(3))
         assert a.flow.pinned == 3 && a.flow.layers.len() > 1
+    }
+    if std.os.target_os() != 1 {
+        scene.invalidate()
+        let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)
+        scene.input_with(mut a, .Down { x: 121.0, y: 25.0 }, draw, test_action)
+        scene.input_with(mut a, .Up { x: 121.0, y: 25.0 }, draw, test_action)
+        assert a.focus == 2 && a.flow.pinned == NONE
     }
 }
 
@@ -1247,6 +1422,185 @@ test "Windows root checks use whole folder names regardless of case" {
     for folder in ["Library", "liBRary", "aPPdata", "Windows", "Program Files", "PROGRAM FILES (x86)", "ProgramData", "SYSTEM", "extensions", "NODE_MODULES", ".hidden", "Editor.APP"] {
         assert !windows_project_root("D:/src/$folder")
         assert !windows_project_root("D:/src/$folder/libraryClients")
+    }
+}
+
+test "Windows rejects a cache tag whose length changed without a new timestamp" {
+    if std.os.target_os() != 2 { return }
+    provide { std.sys.Host, std.os.Libc, Folder } {
+        let tmp = std.r#test.TempDir.with_prefix("leech")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.os.DirFd.open_dir_nofollow(tmp.path())?
+        defer std.os.DirFd.close_quiet(move dir)
+        let path = std.path.join(tmp.path(), "CACHEDIR.TAG")
+        std.sys.Fs.write(path, std.bytes.of_str("Signature: 8a477f597d28d172789f06886806bc55"))?
+        let write = std.sys.win_timestamp_to_filetime_ticks(std.sys.Fs.stat(path)?.modified.ns).to_u64()
+        let buf = std.bytes.Bytes.zeroed(43)
+        assert win_cache_tag(dir, write, 43, mut buf)
+        assert !win_cache_tag(dir, write, 44, mut buf)
+        assert !win_cache_tag(dir, write - 1, 43, mut buf)
+    }
+}
+
+test "Windows cache identity follows the directory, not its name" {
+    if std.os.target_os() != 2 { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // The "go" above the scan root must not turn "mod" into the enclosing cache.
+        let root = std.text.replace("${dir.path()}/go/pkg", "\\", "/")
+        let path = "$root/mod/GPUCache"
+        put("$path/sub/data")?
+        let inventory = read_disk(root)
+        assert inventory.items.len() == 1 && inventory.items[0].identity == EntryId {} && !inventory.items[0].windows_eligible
+        let d = read_disk_mode(root, true)
+        assert d.items.len() == 1 && !d.can_trash(d.items[0].node)
+        let id = d.items[0].identity
+        let .Some(actual) = std.sys.Fs.stat(path)?.file_id() else { assert false; return }
+        assert id.device != 0 && id.device == actual.dev && id.ino == actual.low && id.ino_hi == actual.high
+
+        // Replace the cache between listing it and visiting its queued child.
+        put("$path/sub/.git")?
+        let scan = Scan.new()
+        scan.win_review = true
+        defer (move scan).close()
+        // Concurrent checks with a matching low word may still name different objects.
+        let passed = std.sync.Atomic.new(0u64)
+        std.tasks.parallel_for(8, |worker: u64| -> () {
+            for i in 0..8u64 {
+                let ok = match (worker + i) % 8 {
+                    0 => !scan.win_recheck(root, actual)
+                    1 => !scan.win_recheck(path, std.sys.FileId { dev: actual.dev ^ 1, ..actual })
+                    2 => !scan.win_recheck(path, std.sys.FileId { high: actual.high ^ 1, ..actual })
+                    3 => !scan.win_recheck(path, std.sys.FileId { low: actual.low ^ 1, ..actual })
+                    _ => scan.win_recheck(path, actual)
+                }
+                if ok { let _ = passed.fetch_add(1, .Relaxed) }
+            }
+        })
+        assert passed.load(.Acquire) == 64
+        let mine: Vec<Work> = [Work { id: 0, path: std.bytes.Bytes.from_vec(std.bytes.of_str(root)) }]
+        let buf = std.bytes.Bytes.zeroed(16385)
+        let out = Batch.new()
+        for i in 0..4u32 {
+            let job = mine.pop()?
+            let b = one(job.id, NONE, 0)
+            scan.list_windows(job, mut buf, mut b.listed[0], mut mine, mut out)
+            if i == 2 {
+                assert b.listed[0].identity.ino == id.ino
+                // Warm the shared check before swapping the directory.
+                assert scan.win_recheck(path, actual) && scan.win_recheck(path, actual)
+                std.sys.Fs.rename(path, "$root/old")?
+                put("$path/sub/data")?
+            }
+            if i == 3 { assert b.listed[0].skipped || b.listed[0].denied }
+        }
+        let fresh = read_disk_mode(root, true)
+        assert fresh.items.len() == 1 && fresh.items[0].identity.device == id.device && fresh.items[0].identity.ino != id.ino
+        assert !d.items[0].windows_eligible // TempDir is hidden.
+        assert std.sys.Fs.stat("$root/old")?.file_id() == .Some(actual)
+
+        // The scan can start below the three markers of a bare repository.
+        let heads = "$root/repo/refs/heads"
+        std.sys.Fs.make_dir_all("$root/repo/objects")?
+        std.sys.Fs.write("$root/repo/HEAD", [1])?
+        put("$heads/GPUCache/feature")?
+        let refs = read_disk_mode(heads, true)
+        assert refs.files == 1 && refs.items.len() == 1 && refs.items[0].identity == EntryId {}
+    }
+}
+
+test "Windows rechecks a reviewed cache and its descendants without moving it" {
+    if std.os.target_os() != 2 { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.text.replace(dir.path(), "\\", "/")
+        let path = "$root/GPUCache"
+        let tag = "$path/CACHEDIR.TAG"
+        std.sys.Fs.make_dir_all("$path/sub")?
+        std.sys.Fs.write("$path/sub/file", [1])?
+        std.sys.Fs.write(tag, std.bytes.of_str("Signature: 8a477f597d28d172789f06886806bc55"))?
+        let d = read_disk_mode(root, true)
+        let it = d.items[0]
+        // TempDir is hidden. Exercise the filesystem checks separately from the selection gate.
+        assert !d.revalidate_windows_cache(it.node) && !d.revalidate_windows_cache(0)
+        assert d.same_windows_cache(it)
+        assert !d.same_windows_cache(Item { identity: EntryId { ino_hi: it.identity.ino_hi ^ 1, ..it.identity }, ..it })
+
+        // Same size and file count, without changing the cache root's timestamp.
+        std.sys.Fs.rename("$path/sub/file", "$path/sub/.git")?
+        assert !d.same_windows_cache(it) && std.sys.Fs.stat("$path/sub/.git")?.len == 1
+        std.sys.Fs.rename("$path/sub/.git", "$path/sub/file")?
+        std.sys.Fs.make_dir_all("$path/sub/empty")?
+        assert !d.same_windows_cache(it)
+        let expanded = read_disk_mode(root, true)
+        assert expanded.same_windows_cache(expanded.items[0])
+        std.sys.Fs.write("$path/sub/file", [1, 2])?
+        assert !expanded.same_windows_cache(expanded.items[0])
+        let resized = read_disk_mode(root, true)
+        assert resized.same_windows_cache(resized.items[0])
+        std.sys.Fs.write(tag, std.bytes.of_str("Signature: 8a477f597d28d172789f06886806bc54"))?
+        let changed = read_disk_mode(root, true)
+        assert changed.items.len() == 1 && !resized.same_windows_cache(resized.items[0])
+        let old = changed.items[0]
+        assert changed.same_windows_cache(old)
+        std.sys.Fs.rename(path, "$root/original")?
+        std.sys.Fs.make_dir_all("$path/sub/empty")?
+        std.sys.Fs.write("$path/sub/file", [1, 2])?
+        std.sys.Fs.write(tag, std.bytes.of_str("Signature: 8a477f597d28d172789f06886806bc54"))?
+        assert !changed.same_windows_cache(old) && !changed.can_trash(old.node)
+        assert std.sys.Fs.stat("$root/original/sub/file")?.len == 2 && std.sys.Fs.stat("$path/sub/file")?.len == 2
+    }
+}
+
+test "Windows detects a renamed large file and a newly tagged parent" {
+    if std.os.target_os() != 2 { return }
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.text.replace(dir.path(), "\\", "/")
+        let sub = "$root/project/GPUCache/sub"
+        put("$sub/original")?
+        let d = read_disk_mode(root, true)
+        let it = d.items[0]
+        assert d.same_windows_cache(it)
+        std.sys.Fs.rename("$sub/original", "$sub/renamed")?
+        let renamed = d.same_windows_cache(it)
+        std.sys.Fs.rename("$sub/renamed", "$sub/original")?
+        std.sys.Fs.write("$root/project/CACHEDIR.TAG", std.bytes.of_str("Signature: 8a477f597d28d172789f06886806bc55"))?
+        let retagged = d.same_windows_cache(it)
+        assert !renamed && !retagged
+    }
+}
+
+test "Windows eligibility requires a complete cache, an identity and a safe path" {
+    for (name, marks, allowed) in [("tagged", CACHE_TAG, true), (".next", 0, true), ("node_modules", 0, true),
+        (".GiT", VENV, false), ("AppData", CMAKE_CACHE, false), ("Windows", VENV, false), ("Editor.app", VENV, false),
+        ("nested", CACHE_TAG, false)] {
+        let d = Disk.new(if name == "nested" { "D:/AppData/work" } else { "D:/work" }, 0)
+        let root = one(0, NONE, 0)
+        root.listed[0].marks = GIT | PACKAGE
+        root.add_kid(1, name, true, 0, 0)
+        root.listed[0].kids_end = 1
+        d.merge(move root)
+        let cache = one(1, NONE, 43)
+        cache.listed[0].marks = marks
+        cache.listed[0].identity = EntryId { device: 7, ino: 8, ino_hi: 9 }
+        d.merge(move cache)
+        d.finish()
+        assert d.items.len() == 1
+        let it = d.items[0]
+        assert d.windows_eligible(it) == allowed
+        if std.os.target_os() == 2 { assert it.windows_eligible == allowed && !d.can_trash(1) }
+        if !allowed { continue }
+        assert !d.windows_eligible(Item { node: 0, ..it })
+        assert !d.windows_eligible(Item { kind: .Tree, ..it })
+        assert !d.windows_eligible(Item { inspect_only: true, ..it })
+        assert !d.windows_eligible(Item { identity: EntryId { device: 7 }, ..it })
+        assert !d.windows_eligible(Item { identity: EntryId { ino: 8 }, ..it })
+        d.nodes[1].incomplete = true
+        assert !d.windows_eligible(it)
     }
 }
 
@@ -1452,6 +1806,10 @@ priv fn map_click(mut sh: ui.Window, mut scene: ui.Scene<Msg>, mut app: App, r: 
 test "one click selects a folder and a second rapid click enters it" {
     provide { ui.WindowHost } {
         let a = project_folders()
+        // Neither material is available on this flat map. The cutaway must stay closed.
+        assert !a.liquid && !a.flow.enabled
+        a.act(.ThreeD(true))
+        assert !a.flow.open
         let scene = ui.Scene.open<Msg>(2048, a.w, a.h)
         let sh = ui.Window.headless(.Dark)
         let _ = scene.step_with(a, mut sh, ui.OutlineText {}, draw)

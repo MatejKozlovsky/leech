@@ -1,9 +1,11 @@
-/// A cutaway of up to three maps. Keep the 2D rectangles in disk order so
-/// selection, projection and the return to the flat map share one layout.
+/// A cutaway of the maps along one path, one plane per folder. Keep the 2D rectangles in disk
+/// order so selection, projection and the return to the flat map share one layout.
 namespace leech
 
 pub struct Layer {
     root: u32
+    /// 1-based level of this folder from the scanned root; the plane's LEVEL tag.
+    level: u64
     tiles: Vec<Cell>
     branch: u32
     anchor: ui.Rect
@@ -27,6 +29,10 @@ pub struct Flow {
     files: Vec<u32> = []
     layers: Vec<Layer> = []
 }
+
+/// The most planes the cutaway stacks, a guard against pathological nesting; plane heights shrink
+/// with the count so every level of an ordinary path is drawn.
+pub const MAX_LAYERS: u64 = 24
 
 /// Only files with individual nodes can be traced. Skip entire subtrees
 /// once they cannot beat the fifth largest file. Never visit a trashed tree.
@@ -59,13 +65,43 @@ priv fn largest_files(d: Disk, root: u32, matches: bool, large: bool) -> Vec<u32
 fn App.restack(mut a: App) {
     a.flow.layers.clear()
     if !a.flow.open && a.flow.spread == 0.0 { return }
+    // Distance of the focused folder from the scanned root, so the LEVEL tags keep identifying
+    // the real level even when a stack capped at MAX_LAYERS cannot start at the root.
+    let depth: u64 = 0
+    let at = a.focus
+    while at != 0 { at = a.disk.parent(at); depth += 1 }
+    // One plane for each folder from the scanned root (node 0) down to the focused folder, with
+    // the tile leading to the next level as its branch.
+    if !a.flow.overview {
+        let above: Vec<u32> = []
+        let up = a.focus
+        while up != 0 && above.len() + 1 < MAX_LAYERS { up = a.disk.parent(up); above.push(up) }
+        above.reverse()
+        let ok = for j in 0..above.len() {
+            let next = if j + 1 < above.len() { above[j + 1] } else { a.focus }
+            let tiles: Vec<Cell> = []
+            fill(a.disk, above[j], a.map_rect(), 0, NONE, a.matches_only, true, mut tiles)
+            let branch: u32 = NONE
+            let anchor = ui.Rect.zero()
+            for c in tiles {
+                if c.depth != 0 || c.node == REST { continue }
+                if a.disk.under(next, c.top) || a.disk.under(c.top, next) { branch = c.top; anchor = c.rect; break }
+            }
+            if branch == NONE { break false }
+            a.flow.layers.push(Layer { root: above[j], level: depth - above.len() + j + 1, tiles: move tiles, branch, anchor })
+        } else { true }
+        if !ok { a.flow.layers.clear() }
+    }
     let node = a.focus
-    for _ in 0..3u64 {
+    let level = depth + 1
+    // Then one plane per folder below it, all the way down, until the branch ends.
+    loop {
+        if a.flow.layers.len() >= MAX_LAYERS { break }
         let tiles: Vec<Cell> = []
         fill(a.disk, node, a.map_rect(), 0, NONE, a.matches_only, true, mut tiles)
         if tiles.is_empty() { break }
         if a.flow.overview {
-            a.flow.layers.push(Layer { root: node, tiles: move tiles, branch: NONE, anchor: ui.Rect.zero() })
+            a.flow.layers.push(Layer { root: node, level, tiles: move tiles, branch: NONE, anchor: ui.Rect.zero() })
             break
         }
         let choice: Option<Cell> = .None
@@ -75,10 +111,11 @@ fn App.restack(mut a: App) {
             if choice.is_none() { choice = .Some(c) }
         }
         let .Some(c) = choice else { break }
-        a.flow.layers.push(Layer { root: node, tiles: move tiles, branch: c.top, anchor: c.rect })
+        a.flow.layers.push(Layer { root: node, level, tiles: move tiles, branch: c.top, anchor: c.rect })
         if a.flow.pinned != NONE && !a.disk.under(a.flow.pinned, c.top) { break }
         if c.node == node || !a.disk.is_dir(c.node) || a.matches_only && a.disk.item_at(c.node).is_some() { break }
         node = c.node
+        level += 1
     }
 }
 

@@ -113,7 +113,9 @@ The Linux workflow uploads the tested package and its runtime dependencies only 
 
 ## Windows preview
 
-Use Windows 10 or 11 on a processor that supports x86-64-v3; AVX2 alone is not sufficient. Extract the Windows zip from [Releases](https://github.com/cyriltovena/leech/releases). Open **Leech.exe** to scan your user profile. If the profile is unavailable, Leech starts on the system drive. The preview is unsigned. If Windows reports a missing VCRUNTIME140.dll, install the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe).
+Use Windows 10 or 11 on a processor that supports x86-64-v3. AVX2 alone is insufficient. Download the Windows ZIP from [Releases](https://github.com/cyriltovena/leech/releases). Compare the ZIP's SHA-256 with its entry in `SHA256SUMS` before extracting it. The preview is unsigned.
+
+Open **Leech.exe** to scan your user profile. If the profile is unavailable, Leech starts on the system drive. If Windows reports a missing VCRUNTIME140.dll, install or repair the [Microsoft Visual C++ x64 runtime](https://aka.ms/vc14/vc_redist.x64.exe) and retry. See the [Windows ZIP release checks](docs/windows-zip.md) for verification, upgrades and removal.
 
 Choose **This PC** to see drives, **Folder…** (`Ctrl+O`) to start at the current folder, or **Home** to return to your profile. Select a drive or folder and click **Scan**. Leech keeps your current map if you cancel or the folder is inaccessible. You can also drag a folder onto the executable or pass a path in PowerShell.
 
@@ -121,9 +123,15 @@ Choose **This PC** to see drives, **Folder…** (`Ctrl+O`) to start at the curre
 .\Leech.exe "D:\Projects"
 ```
 
-**Rescan** checks the current folder and refreshes the scan time and free space. If the folder or drive is unavailable, Leech keeps the current map.
+**Manual updates** — Some releases omit Windows. [v0.1.11](https://github.com/cyriltovena/leech/releases/tag/v0.1.11) includes `leech-0.1.11-windows-x64.zip` and `SHA256SUMS`. Quit Leech and extract the verified ZIP into a new folder. Keep the previous folder until the new copy opens and scans correctly.
 
-The Windows preview includes the live map, the 3D view, search, filters, worktree inspection and **Show in File Explorer**. It skips reparse points and offline placeholders. The sizes are logical file lengths, so sparse files and hard links can inflate totals. Review files in Explorer. Leech does not delete files on Windows. The map compiles its shaders with the `d3dcompiler_47.dll` that ships with Windows. If that fails, Leech draws flat tiles or hides the 3D control.
+**Rescan** (`Ctrl+R`) scans the entire map again and refreshes the scan time and free space. In **Flat**, open a subfolder and press `Ctrl+Shift+R` to scan only that folder and its contents. It becomes the new map root. Use **Folder…** to reopen a parent. If the folder or drive is unavailable, Leech keeps the current map.
+
+The Windows preview includes the live map, the 3D view, search, filters, worktree inspection and **Show in File Explorer**. Leech skips reparse points and offline placeholders. The sizes are logical file lengths, so sparse files and hard links can inflate totals. Review files in Explorer. Leech does not delete files on Windows. The map compiles its shaders with the `d3dcompiler_47.dll` that ships with Windows. If that fails, Leech draws flat tiles or hides the 3D control.
+
+Use **Copy Path** (`Ctrl+Shift+C`) to copy the full path of the item in the inspector. From the 3D file list, choose **Inspect selected file** first. With the inspector closed, the shortcut copies the current folder’s path.
+
+On fixed local drives, Leech checks that `CACHEDIR.TAG` is a regular file starting with the exact 43-byte signature. Ordinary scans do not collect NTFS cache identities. A tag never authorizes cleanup. Incomplete caches and caches containing Git checkouts, linked worktrees or bare repositories are excluded.
 
 For an unprotected, tagged cache already in the scan, a local Cargo project’s `build.target-dir` can identify a direct child of the project or its parent as a Rust build. Names must match exactly. The directory may be shared. Leech does not follow the configured path or infer past environment or command-line overrides.
 
@@ -156,7 +164,7 @@ Switch to **3D** to follow a large file through its parent folders. Each layer h
 
 ## Git worktrees
 
-On Windows, a **Partial scan** reports how many folders had skipped entries or read errors. Incomplete worktrees keep their scanned sizes on the map and stay out of Git review.
+On Windows, a **Partial scan** reports how many folders had skipped entries or read errors. A junction passed as the scan root counts as skipped. If a folder is incomplete and no file sizes are available, the map says so. Incomplete worktrees keep their scanned sizes on the map and stay out of Git review.
 
 Worktrees are for inspection only. Run Git checks only on repositories you trust. Local checks use cached remote information. The optional GitHub check uses an authenticated `gh` CLI to look up the commit and pull requests on GitHub. Leech does not fetch, push or remove worktrees.
 
@@ -171,7 +179,41 @@ blood build leech.main --release --emit-ir --target x86_64-pc-windows-msvc -o ir
 
 Copy the Blood distribution license and notices into that directory as shown in the [Windows workflow](.github/workflows/windows.yml). Transfer the directory and checkout to Windows. Run `./tools/windows.ps1` in PowerShell 7 with Clang, LLD, llvm-rc and the Visual Studio C++ tools. The script builds the app, checks the version of Leech.exe against updates.blood and tests a scan and two Direct3D frames, one of them in 3D.
 
+The Windows checks sample map pixels on the WARP software adapter. The unfolded cutaway must show at least 32 distinct levels of deep red. The workflow saves both BGRA frames on failure.
+
 The pinned Blood UI has no custom Direct3D shaders. The script applies `tools/blood-ui-windows-materials.patch` to the copy of the UI sources in `ir-win` before it compiles them. The patch is specific to the pinned revision, so review it when you upgrade Blood. A plain `blood build` on Windows skips the patch and draws flat tiles.
+
+### Windows scan benchmark
+
+Run the opt-in comparison in PowerShell 7.4 or later with two trusted builds on the same machine. Use a local NTFS temp directory with enough space for a million small files.
+
+```powershell
+foreach ($count in 100000, 1000000) {
+    ./tools/windows-benchmark.ps1 -Baseline ./preview/Leech.exe -Candidate ./dist/Leech.exe -Files $count
+}
+```
+
+Each layout gets a fresh temporary tree of one-byte files. The wide layout puts all files in the root. The deep layout spreads them evenly along a chain of 100 directories. Both builds scan the same tree with `--time` before cleanup. The first pair warms the cache. Five measured pairs alternate which build runs first. The script checks file and directory counts and reports median read and finish times in milliseconds and the highest sampled private memory in bytes. Short scans can miss the peak.
+
+Record the build IDs, Windows build, CPU, RAM, storage model and sample count with the aggregate results. Investigate increases above 10% in median read time or 15% in sampled peak private memory before setting CI limits.
+
+Windows CI uses `-Smoke` with 100 files per layout and one measured pair to check scan output and counts without reporting performance.
+
+For separate cold trials, prepare one fixture before rebooting. Save the returned path locally and keep the tree intact across trials.
+
+```powershell
+./tools/windows-benchmark.ps1 -Prepare -Layout deep -Files 100000
+```
+
+After each fresh boot, set `$fixture` to that path and run one trusted build, alternating builds between boots. Match the layout and file count used during preparation.
+
+```powershell
+./tools/windows-benchmark.ps1 -Candidate ./dist/Leech.exe -Root $fixture -Layout deep -Files 100000
+```
+
+The script reads the existing tree once without warming it up, writing to it or deleting it. Only the operator can attest to the cache conditions. Record them with each result and remove the prepared fixture manually after the trials.
+
+For UI trials, use the same GPU, driver, window size and map view. Measure the 95th percentile of intervals between presented frames during the scan. In separate trials, time cancellation from the cancel action until the scan worker joins. Report the method and sample counts for each trial.
 
 ## Build for macOS
 
@@ -211,6 +253,8 @@ blood lint
 ```
 
 Run `./leech "$HOME" --time` to print scan statistics without opening a window. The optional `--render` mode writes raw BGRA frames to standard output. Use sample folders for recordings because paths and file names are visible.
+
+On Windows, `Leech.exe "D:\Projects" --time --recheck` collects cache identities during the timed scan and rechecks eligible caches after timing ends. Plain `--time` skips both steps. The second pass verifies each cache root’s path and NTFS identity, then compares Git markers and the scanned inventory. Configured Cargo targets stay unverified because their configuration can live outside the cache. Replacing a subfolder with an identical inventory, changing small files without affecting their totals or changing a marker after its check can go undetected. This check never moves files.
 
 [MIT license](LICENSE)
 
