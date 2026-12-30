@@ -213,7 +213,10 @@ priv fn path_links(a: App, mut v: ui.View<Msg>, w: f32) {
 priv fn map(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
     let full = ui.Rect.new(0.0, 0.0, w, h)
     if a.cells.is_empty() && !a.reading && !(a.flow.spread > 0.0 && !a.flow.layers.is_empty()) {
-        let text = if a.matches_only { "No matches here. Reset the filters or choose a parent folder." } else if a.disk.bytes(a.focus) == 0 { "No files to show" } else { "${size_text(a.disk.bytes(a.focus))} in small files" }
+        let text = if a.matches_only { "No matches here. Reset the filters or choose a parent folder." }
+            else if a.disk.bytes(a.focus) > 0 { "${size_text(a.disk.bytes(a.focus))} in small files" }
+            else if std.os.target_os() == 2 && a.disk.nodes[a.focus.to_u64()].incomplete { "Partial scan · no file sizes available here" }
+            else { "No files to show" }
         let f = ui.Font.sized(15.0, ui.FACE_MEDIUM)
         let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new((w - v.measure_text(text, f)) * 0.5, h * 0.5, w, 24.0), color: ink(BONE, 0.76), font: f })
         return

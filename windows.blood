@@ -48,7 +48,9 @@ fn Scan.list_windows(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut me: Liste
     if std.os.target_os() != 2 { return }
     let folder = std.text.from_utf8_lossy(job.path.view_of())
     let wide = win_wide(folder)
-    if win_skip(Folder.attributes(wide.view_of())) { me.denied = true; return }
+    let attrs = Folder.attributes(wide.view_of())
+    if attrs == 0xFFFF_FFFF { me.denied = true; return }
+    if win_skip(attrs) { me.skipped = true; return }
     let prefix = if folder.ends_with("/") { folder.clone() } else { "$folder/" }
     let pattern = win_wide("$prefix*")
     let data = std.sys.WinFindDataW {
