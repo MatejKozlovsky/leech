@@ -131,6 +131,12 @@ if ($partial -match '(?m)^.*\tnode_modules\s*$' -or $partial -notmatch '(?m)^\s*
 }
 if ($partial -notmatch '1 linked worktrees') { throw 'Worktree not recognized' }
 if ($partial -notmatch 'Partial scan: 2 folders with skipped entries, 0 with read errors') { throw 'Missing skipped folders' }
+Invoke-LeechTest '--time --recheck' "$ir/partial-recheck.txt"
+$review = Get-Content "$ir/partial-recheck.txt" -Raw
+if ($review -match '(?m)^.*\tnode_modules\s*$' -or $review -notmatch 'Cache recheck: 1 of 1 matched the scan\. Cleanup disabled\.' -or
+    (Get-Item -LiteralPath "$modules/bundle.js").Length -ne 2000000 -or !(Test-Path -LiteralPath "$modules/package/opaque")) {
+    throw 'Recheck must skip the incomplete cache, preserve its contents and match the unaffected Rust build'
+}
 # Cargo aliases belong to the containing directory, not to the volume or the scan root.
 & {
     $sample = Join-Path $ir ("leech-cargo-case-" + [guid]::NewGuid())
@@ -172,6 +178,10 @@ if ($partial -notmatch 'Partial scan: 2 folders with skipped entries, 0 with rea
     if ($out -notmatch ($inventory + '45 B bloat in 2 items') -or $out -notmatch '1 linked worktrees' -or
         $out -notmatch '(?m)^\s*44 B\t1\tApp caches\s*$' -or $out -notmatch '(?m)^\s*1 B\t1\tRust builds\s*$') {
         throw 'Bad cache tag classification or inventory'
+    }
+    Invoke-LeechTest '--time --recheck' "$ir/recheck.txt"
+    if ($out -match 'Cache recheck' -or (Get-Content "$ir/recheck.txt" -Raw) -notmatch 'Cache recheck: 2 of 2 matched the scan\. Cleanup disabled\.') {
+        throw 'Expected a read-only recheck of the two eligible caches only when requested'
     }
     $lock = [IO.File]::Open("$sample/good/CACHEDIR.TAG", 'Open', 'Read', 'None')
     try {
