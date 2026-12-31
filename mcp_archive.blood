@@ -1,0 +1,482 @@
+/// Plan-and-confirm verified move/archive. Secrets are never copied; source removal is gated.
+namespace leech
+
+pub const MOVE_PLAN_EXPIRED_MSG: str = "plan expired; re-run plan_move_archive with the same source and target"
+
+@derive(std.Json)
+pub struct MoveArchivePlan {
+    pub plan_token: str
+    pub source_path: str
+    pub target_dir: str
+    pub destination_path: str
+    pub compress: str
+    pub remove_source: bool
+    pub verify_sha256: bool
+    pub file_count: u64
+    pub total_bytes: u64
+    pub skipped_secrets: Vec<str>
+    pub target_encrypted: Option<bool>
+    pub unencrypted_target_warning: Option<str>
+    pub expires_at_unix: u32
+}
+
+pub struct MovePlanStore { pub plans: Vec<MoveArchivePlan> }
+
+pub fn move_plan_store_copy(s: MovePlanStore) -> MovePlanStore {
+    let v: Vec<MoveArchivePlan> = []
+    for p in s.plans { v.push(p.clone()) }
+    MovePlanStore { plans: v }
+}
+
+pub fn prune_expired_move_plans(store: MovePlanStore, now: u32) -> MovePlanStore {
+    let kept: Vec<MoveArchivePlan> = []
+    for p in store.plans {
+        if p.expires_at_unix >= now { kept.push(p.clone()) }
+    }
+    MovePlanStore { plans: kept }
+}
+
+@derive(std.Json)
+pub struct ApplyMoveArchiveResult {
+    pub plan_token: str
+    pub ok: bool
+    pub destination_path: str
+    pub file_count: u64
+    pub total_bytes: u64
+    pub skipped_secrets: Vec<str>
+    pub verified: bool
+    pub archive_sha256: Option<str>
+    pub source_removed: bool
+    pub source_retained_due_to_secrets: bool
+    pub message: str
+}
+
+priv struct SourceScan {
+    files: Vec<str>
+    rels: Vec<str>
+    skipped_secrets: Vec<str>
+    total_bytes: u64
+}
+
+fn archive_bin_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn find_zstd_bin() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if archive_bin_exists("/opt/homebrew/bin/zstd") { return .Some("/opt/homebrew/bin/zstd") }
+    if archive_bin_exists("/usr/local/bin/zstd") { return .Some("/usr/local/bin/zstd") }
+    if archive_bin_exists("/usr/bin/zstd") { return .Some("/usr/bin/zstd") }
+    let cmd = std.sys.command(if std.os.linux() { "env" } else { "/usr/bin/env" })
+    std.sys.arg(mut cmd, "zstd")
+    std.sys.arg(mut cmd, "--version")
+    if try { std.sys.Process.run_status(cmd)? } is .Ok(out) {
+        if out.status is .Code { code: 0 } { return .Some("zstd") }
+    }
+    .None
+}
+
+fn sha256_bin() -> str needs { std.sys.Fs } {
+    if std.os.target_os() == 1 { return "/usr/bin/shasum" }
+    if archive_bin_exists("/usr/bin/sha256sum") { return "/usr/bin/sha256sum" }
+    if archive_bin_exists("/sbin/sha256sum") { return "/sbin/sha256sum" }
+    "sha256sum"
+}
+
+fn sha256_args(path: str) -> Vec<str> {
+    if std.os.target_os() == 1 { return ["-a", "256", path.clone()] }
+    [path.clone()]
+}
+
+pub fn file_sha256(path: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let bin = sha256_bin()
+    let cmd = std.sys.command(bin)
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    for a in sha256_args(path) { std.sys.arg(mut cmd, a) }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .Err("sha256 tool did not start") }
+    if !(out.status is .Code { code: 0 }) { return .Err("sha256 failed for $path") }
+    let text = out.stdout.trim()
+    let parts = text.split(" ")
+    if parts.is_empty() || parts[0].len() < 64 { return .Err("sha256 output unreadable for $path") }
+    .Ok(parts[0].clone())
+}
+
+fn plist_flag_true(plist: str, key: str) -> Option<bool> {
+    let needle = "<key>$key</key>"
+    let at = plist.find(needle) ?? return .None
+    let rest = plist[at + needle.len()..plist.len()].clone()
+    let window = if rest.len() > 80 { rest[0..80].clone() } else { rest }
+    if window.contains("<true/>") || window.contains("<string>Yes</string>") || window.contains("<string>true</string>") {
+        return .Some(true)
+    }
+    if window.contains("<false/>") || window.contains("<string>No</string>") || window.contains("<string>false</string>") {
+        return .Some(false)
+    }
+    .None
+}
+
+pub fn encryption_from_diskutil_plist(plist: str) -> Option<bool> {
+    let mut_seen = false
+    let mut_any_true = false
+    for key in ["FileVault", "Encrypted", "Encryption"] {
+        if plist_flag_true(plist, key) is .Some(flag) {
+            mut_seen = true
+            if flag { mut_any_true = true }
+        }
+    }
+    if !mut_seen { return .None }
+    .Some(mut_any_true)
+}
+
+fn unencrypted_warning(encrypted: Option<bool>) -> Option<str> {
+    if encrypted is .Some(true) { return .None }
+    if encrypted is .Some(false) {
+        return .Some("target volume is not encrypted; copied data at rest may be readable")
+    }
+    .Some("target volume encryption is unknown or unconfirmed; copied data at rest may be readable")
+}
+
+fn target_encryption(target_dir: str) -> Option<bool> needs { Volume, std.sys.Fs, std.sys.Process } {
+    if std.os.target_os() != 1 { return .None }
+    let (mount, _) = volume_mount_info(target_dir)
+    let probe = if mount != "" { mount } else { target_dir.clone() }
+    encryption_from_diskutil_plist(diskutil_plist(probe))
+}
+
+pub fn secret_basename(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == ".env" { return true }
+    if lower.starts_with(".env.") { return true }
+    if lower.ends_with(".key") || lower.ends_with(".pem") || lower.ends_with(".p12") || lower.ends_with(".pfx") { return true }
+    if lower == "id_rsa" || lower.starts_with("id_rsa.") { return true }
+    if lower == "id_ed25519" || lower.starts_with("id_ed25519.") { return true }
+    if lower.contains("secret") || lower.contains("credentials") { return true }
+    false
+}
+
+fn file_size_nofollow(path: str) -> u64 needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(path, mut st) != 0 { return 0 }
+    std.sys.stat_size(st).to_u64()
+}
+
+fn scan_source_tree(source: str) -> Result<SourceScan, str> needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let files: Vec<str> = []
+    let rels: Vec<str> = []
+    let skipped: Vec<str> = []
+    let total: u64 = 0
+    if path_is_symlink(source) { return .Err("source_path must not be a symlink") }
+    if path_is_file_nofollow(source) {
+        let name = path_last_name(source)
+        if secret_basename(name) {
+            skipped.push(source.clone())
+        } else {
+            files.push(source.clone())
+            rels.push(name)
+            total = file_size_nofollow(source)
+        }
+        return .Ok(SourceScan { files, rels, skipped_secrets: skipped, total_bytes: total })
+    }
+    if !path_is_dir_nofollow(source) { return .Err("source_path is not a file or directory") }
+    scan_source_dir(source, source, mut files, mut rels, mut skipped, mut total)
+    .Ok(SourceScan { files, rels, skipped_secrets: skipped, total_bytes: total })
+}
+
+fn scan_source_dir(root: str, dir: str, mut files: Vec<str>, mut rels: Vec<str>, mut skipped: Vec<str>, mut total: u64) needs { std.sys.Process, std.os.Libc } {
+    for name in list_dir_names(dir) {
+        let child = std.path.join(dir, name)
+        let rel = if strip_slash(dir) == strip_slash(root) { name.clone() } else {
+            let prefix = strip_slash(dir)
+            let root_s = strip_slash(root)
+            let rest = if prefix.len() > root_s.len() { prefix[root_s.len() + 1..prefix.len()].clone() } else { "" }
+            if rest == "" { name.clone() } else { "$rest/$name" }
+        }
+        if secret_basename(name) {
+            skipped.push(child.clone())
+            continue
+        }
+        if path_is_symlink(child) {
+            files.push(child.clone())
+            rels.push(rel)
+            continue
+        }
+        if path_is_dir_nofollow(child) {
+            scan_source_dir(root, child, mut files, mut rels, mut skipped, mut total)
+            continue
+        }
+        if path_is_file_nofollow(child) {
+            files.push(child.clone())
+            rels.push(rel)
+            total += file_size_nofollow(child)
+        }
+    }
+}
+
+fn destination_for(source: str, target_dir: str, compress: str) -> str {
+    let base = path_last_name(source)
+    if compress == "zstd" { return std.path.join(target_dir, "$base.tar.zst") }
+    std.path.join(target_dir, base)
+}
+
+fn copy_one_file(src: str, dst: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let parent = parent_dir(dst)
+    std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return .Err("cannot create destination directory") }
+    if path_is_symlink(src) {
+        let target = read_symlink_target(src)
+        if target == "" { return .Err("cannot read symlink $src") }
+        std.sys.Fs.symlink(target, dst) catch { std.sys.IoError { .. } => return .Err("cannot copy symlink $src") }
+        return .Ok(())
+    }
+    let raw = std.sys.Fs.read(src) catch { std.sys.IoError { .. } => return .Err("cannot read $src") }
+    std.sys.Fs.write(dst, raw) catch { std.sys.IoError { .. } => return .Err("cannot write $dst") }
+    .Ok(())
+}
+
+fn verify_copied_files(scan: SourceScan, source: str, dest_root: str) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    for i in 0..scan.files.len() {
+        let src = scan.files[i].clone()
+        if path_is_symlink(src) { continue }
+        let dst = if path_is_file_nofollow(source) { dest_root.clone() } else { std.path.join(dest_root, scan.rels[i].clone()) }
+        let a = file_sha256(src)?
+        let b = file_sha256(dst)?
+        if a != b { return .Err("sha256 mismatch for ${scan.rels[i]}") }
+    }
+    .Ok(())
+}
+
+fn write_tar_list(path: str, rels: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let body = ""
+    for r in rels {
+        body.push("$r\n")
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(body)) catch { std.sys.IoError { .. } => return .Err("cannot write tar file list") }
+    .Ok(())
+}
+
+fn run_ok(program: str, args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .Err("$program did not start") }
+    if out.status is .Code { code: 0 } { return .Ok(out.stdout) }
+    let err = out.stderr.trim()
+    if err == "" { return .Err("$program failed") }
+    .Err("$program failed: $err")
+}
+
+fn create_zstd_archive(source: str, scan: SourceScan, dest: str, state_dir: str, token: str) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let zstd = find_zstd_bin() ?? return .Err("zstd is not installed")
+    let work = "$state_dir/move-stage-$token"
+    std.sys.Fs.make_dir_all(work) catch { std.sys.IoError { .. } => return .Err("cannot create archive staging dir") }
+    let list_path = "$work/files.txt"
+    write_tar_list(list_path, scan.rels.clone())?
+    let tar_path = "$work/archive.tar"
+    let tar_bin = if std.os.target_os() == 1 { "/usr/bin/tar" } else { "tar" }
+    if path_is_file_nofollow(source) {
+        let parent = parent_dir(source)
+        let _ = run_ok(tar_bin, ["-C", parent, "-cf", tar_path.clone(), "-T", list_path.clone()])?
+    } else {
+        let _ = run_ok(tar_bin, ["-C", source.clone(), "-cf", tar_path.clone(), "-T", list_path.clone()])?
+    }
+    let _ = run_ok(zstd, ["-f", "-q", tar_path.clone(), "-o", dest.clone()])?
+    let _ = run_ok(zstd, ["-t", dest.clone()])?
+    let extracted = "$work/check.tar"
+    let _ = run_ok(zstd, ["-d", "-f", "-q", dest.clone(), "-o", extracted.clone()])?
+    let listing = run_ok(tar_bin, ["-tf", extracted.clone()])?
+    for line in listing.split("\n") {
+        let name = path_last_name(line.trim())
+        if name != "" && secret_basename(name) { return .Err("archive contains skipped secret $name") }
+    }
+    let digest = file_sha256(dest)?
+    let sidecar = "$dest.sha256"
+    std.sys.Fs.write(sidecar, std.bytes.of_str("$digest  ${path_last_name(dest)}\n")) catch { std.sys.IoError { .. } => return .Err("cannot write sha256 sidecar") }
+    let _ = std.sys.Fs.remove_tree(work) catch { std.sys.IoError { .. } => () }
+    .Ok(digest)
+}
+
+fn remove_non_secret_source(source: str, scan: SourceScan) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    if scan.skipped_secrets.is_empty() {
+        std.sys.Fs.remove_tree(source) catch { std.sys.IoError { .. } => return .Err("cannot remove source after verify") }
+        return .Ok(())
+    }
+    for src in scan.files {
+        let _ = std.sys.Fs.remove(src) catch { std.sys.IoError { .. } => return .Err("cannot remove copied source file") }
+    }
+    .Ok(())
+}
+
+fn find_move_plan(store: MovePlanStore, token: str) -> Option<u64> {
+    for i in 0..store.plans.len() {
+        if store.plans[i].plan_token == token { return .Some(i) }
+    }
+    .None
+}
+
+fn remove_move_plan_at(plans: Vec<MoveArchivePlan>, skip: u64) -> Vec<MoveArchivePlan> {
+    let kept: Vec<MoveArchivePlan> = []
+    for i in 0..plans.len() {
+        if i != skip { kept.push(plans[i].clone()) }
+    }
+    kept
+}
+
+pub fn plan_move_archive(
+    launch: McpLaunch,
+    move store: MovePlanStore,
+    source_path: str,
+    target_dir: str,
+    compress: str,
+    remove_source: bool,
+    verify_sha256: bool,
+    now: u32,
+) -> Result<(MoveArchivePlan, MovePlanStore), str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, Volume } {
+    if compress != "none" && compress != "zstd" { return .Err("compress must be none or zstd") }
+    if remove_source && !launch.allow_delete {
+        return .Err("remove_source requires --allow-delete")
+    }
+    let source = match launch.read.resolve(source_path) {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    if path_is_excluded(source, expanded_excluded_paths(load_active_policy(launch).policy)) {
+        return .Err("source_path is excluded by policy")
+    }
+    if path_protected(source, launch.protect) { return .Err("source_path is a protected path") }
+    if policy_block_reason(source, load_active_policy(launch).policy) is .Some(why) {
+        return .Err("source_path refused: $why")
+    }
+    if !(std.sys.Fs.exists(target_dir) ?? false) { return .Err("target_dir does not exist") }
+    if !launch.write.allows(target_dir) { return .Err("target_dir is outside write roots") }
+    if remove_source && !launch.write.allows(source) { return .Err("source_path is outside write roots") }
+    if compress == "zstd" && find_zstd_bin() is .None { return .Err("zstd is not installed") }
+    let scan = scan_source_tree(source.clone())?
+    let dest = destination_for(source.clone(), target_dir.clone(), compress.clone())
+    if std.sys.Fs.exists(dest) ?? false { return .Err("destination_path already exists") }
+    let encrypted = target_encryption(target_dir.clone())
+    let token = "move-$now-${scan.files.len()}-${scan.total_bytes}"
+    let plan = MoveArchivePlan {
+        plan_token: token,
+        source_path: source,
+        target_dir: target_dir.clone(),
+        destination_path: dest,
+        compress: compress.clone(),
+        remove_source,
+        verify_sha256,
+        file_count: scan.files.len(),
+        total_bytes: scan.total_bytes,
+        skipped_secrets: scan.skipped_secrets,
+        target_encrypted: encrypted,
+        unencrypted_target_warning: unencrypted_warning(encrypted),
+        expires_at_unix: now + launch.plan_ttl_secs,
+    }
+    let plans = store.plans
+    plans.push(plan.clone())
+    .Ok((plan, MovePlanStore { plans }))
+}
+
+pub fn apply_move_archive(
+    launch: McpLaunch,
+    move store: MovePlanStore,
+    plan_token: str,
+    confirm: bool,
+    now: u32,
+) -> Result<(ApplyMoveArchiveResult, MovePlanStore), str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, Volume } {
+    if !confirm { return .Err("confirm must be true") }
+    let idx = find_move_plan(store, plan_token) ?? return .Err("unknown plan_token")
+    let plan = store.plans[idx].clone()
+    if now > plan.expires_at_unix { return .Err(MOVE_PLAN_EXPIRED_MSG) }
+    if plan.remove_source && !launch.allow_delete { return .Err("remove_source requires --allow-delete") }
+    if policy_block_reason(plan.source_path, load_active_policy(launch).policy) is .Some(why) {
+        return .Err("source_path refused: $why")
+    }
+    let scan = scan_source_tree(plan.source_path.clone())?
+    let dest = plan.destination_path.clone()
+    if plan.compress == "zstd" {
+        std.sys.Fs.make_dir_all(plan.target_dir) catch { std.sys.IoError { .. } => return .Err("cannot create target_dir") }
+        let digest = create_zstd_archive(plan.source_path.clone(), scan.clone(), dest.clone(), launch.state_dir, plan.plan_token.clone())?
+        let verified = true
+        let mut_removed = false
+        let mut_retained = false
+        if plan.remove_source {
+            if !verified { return .Err("verification failed; source was not removed") }
+            remove_non_secret_source(plan.source_path.clone(), scan.clone())?
+            mut_removed = scan.skipped_secrets.is_empty()
+            mut_retained = !scan.skipped_secrets.is_empty()
+        }
+        match append_audit(launch.state_dir, now, plan.source_path.clone(), plan.total_bytes, 0, true) catch { std.sys.IoError { .. } => .Err("audit io") } {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+        let plans = remove_move_plan_at(store.plans, idx)
+        return .Ok((ApplyMoveArchiveResult {
+            plan_token: plan.plan_token.clone(),
+            ok: true,
+            destination_path: dest,
+            file_count: scan.files.len(),
+            total_bytes: plan.total_bytes,
+            skipped_secrets: scan.skipped_secrets,
+            verified,
+            archive_sha256: .Some(digest),
+            source_removed: mut_removed,
+            source_retained_due_to_secrets: mut_retained,
+            message: if mut_retained { "archived; source retained due to skipped secrets" } else { "archived and verified" },
+        }, MovePlanStore { plans }))
+    }
+    if path_is_file_nofollow(plan.source_path) {
+        if scan.files.len() == 1 {
+            copy_one_file(plan.source_path.clone(), dest.clone())?
+        }
+    } else {
+        std.sys.Fs.make_dir_all(dest) catch { std.sys.IoError { .. } => return .Err("cannot create destination_path") }
+        for i in 0..scan.files.len() {
+            let dst = std.path.join(dest.clone(), scan.rels[i].clone())
+            copy_one_file(scan.files[i].clone(), dst)?
+        }
+    }
+    let need_verify = plan.verify_sha256 || plan.remove_source
+    if need_verify {
+        match verify_copied_files(scan.clone(), plan.source_path.clone(), dest.clone()) {
+            .Ok(()) => {}
+            .Err(problem) => {
+                match append_audit(launch.state_dir, now, plan.source_path.clone(), plan.total_bytes, 0, false) catch { std.sys.IoError { .. } => .Err("audit io") } {
+                    .Ok(()) => {}
+                    .Err(_) => {}
+                }
+                return .Err("verification failed; source was not removed: $problem")
+            }
+        }
+    }
+    let mut_removed = false
+    let mut_retained = false
+    if plan.remove_source {
+        remove_non_secret_source(plan.source_path.clone(), scan.clone())?
+        mut_removed = scan.skipped_secrets.is_empty()
+        mut_retained = !scan.skipped_secrets.is_empty()
+    }
+    match append_audit(launch.state_dir, now, plan.source_path.clone(), plan.total_bytes, 0, true) catch { std.sys.IoError { .. } => .Err("audit io") } {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+    let plans = remove_move_plan_at(store.plans, idx)
+    .Ok((ApplyMoveArchiveResult {
+        plan_token: plan.plan_token.clone(),
+        ok: true,
+        destination_path: dest,
+        file_count: scan.files.len(),
+        total_bytes: plan.total_bytes,
+        skipped_secrets: scan.skipped_secrets,
+        verified: need_verify,
+        archive_sha256: .None,
+        source_removed: mut_removed,
+        source_retained_due_to_secrets: mut_retained,
+        message: if mut_retained { "copied; source retained due to skipped secrets" } else { "copied and verified" },
+    }, MovePlanStore { plans }))
+}
+
+pub fn summarize_plan_move_archive(plan: MoveArchivePlan) -> str {
+    let warn = if plan.unencrypted_target_warning is .Some(_) { "; unencrypted target warning" } else { "" }
+    "Move plan ${plan.plan_token}: ${plan.file_count} file(s), ${size_text(plan.total_bytes)} -> ${plan.destination_path}$warn"
+}
+
+pub fn summarize_apply_move_archive(out: ApplyMoveArchiveResult) -> str {
+    "Applied ${out.plan_token}: ${out.message} (${out.file_count} file(s))"
+}

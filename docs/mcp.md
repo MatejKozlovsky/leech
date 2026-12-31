@@ -113,6 +113,7 @@ Save to `~/Library/LaunchAgents/com.github.cyriltovena.leech.mcp.plist`, then `l
 | `list_local_snapshots` | tmutil local snapshot names (macOS; empty list elsewhere) |
 | `get_policy` | Active cleanup policy (custom file or built-in safe defaults) |
 | `explain_disk_usage` | df vs du: live scan, purgeable space, local snapshots, unaccounted gap |
+| `audit_git_worktrees` | Read-only git repo/worktree audit: dirty, unpushed, merged, symlink deps, size, owner |
 
 Every read-only tool carries MCP annotations: `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, plus a human `title`.
 
@@ -123,8 +124,10 @@ Scan-related tools return `scanned_at_unix`, `from_cache`, and diagnostics (`mod
 | Tool | Flags | Purpose |
 | --- | --- | --- |
 | `plan_cleanup` | `--allow-delete`, write roots | Validate paths; mint `plan_id`, `confirm_phrase`, `items_digest`, and `expires_at_unix` (`--plan-ttl`, default 30 min) |
-| `apply_cleanup` | same | Trash or delete after exact confirm phrase; returns `moved_bytes` (planned size applied) and `freed_bytes` (actual `df` delta). Trash summaries note that space frees only after emptying Trash. |
+| `apply_cleanup` | same | Trash or delete after exact confirm phrase; returns `moved_bytes` (planned size applied) and `freed_bytes` (actual `df` delta). Git checkouts are bundled to `<state_dir>/git-bundles/` before removal. Trash summaries note that space frees only after emptying Trash. |
 | `delete_local_snapshot` | `--allow-delete` and `--allow-snapshot-delete` | Delete one `com.apple.TimeMachine.*` snapshot via plan |
+| `plan_move_archive` | `--allow-delete`, write roots | Plan a verified copy or zstd archive; skips secret filenames; mint `plan_token` |
+| `apply_move_archive` | same | Apply after `confirm: true`; SHA-256 verify; never copies secrets; source removal keeps skipped secret files |
 
 Policy (`<state_dir>/policy.json` or `--policy-file`) is read-only input. `protected_paths`, `user_decisions` (`keep`/`skip`), and `other_bots` are skipped or flagged in `cleanup_candidates` and `reclaim_estimate`, and refused in `plan_cleanup` / `apply_cleanup`. `delete_local_snapshot` always refuses names matching `protected_snapshot_prefixes`, including `com.apple.os.update` when no policy file exists. `excluded_scan_paths` are never opened by MCP scans. `largest_entries` includes `owner` and `by_owner`; `changes_since` includes `owner_deltas`.
 

@@ -23,11 +23,12 @@ pub struct McpState {
     pub launch: McpLaunch
     pub cache: ScanCache
     pub plans: PlanStore
+    pub move_plans: MovePlanStore
     pub tm: TmutilBackend
 }
 
 pub fn McpState.new(move launch: McpLaunch) -> McpState {
-    McpState { launch, cache: ScanCache {}, plans: PlanStore { plans: [] }, tm: .Real }
+    McpState { launch, cache: ScanCache {}, plans: PlanStore { plans: [] }, move_plans: MovePlanStore { plans: [] }, tm: .Real }
 }
 
 pub fn run_mcp(args: [str]) -> u8 needs { std.sys.Stdio, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
@@ -157,6 +158,26 @@ pub fn dispatch_tool(mut state: McpState, call: mcp.Tool.Call) -> mcp.Tool.Resul
             .Err(bad) => mcp.Tool.Result.error(bad.format())
         }
     }
+    if name == "audit_git_worktrees" {
+        let args = AuditGitArgs { roots: .None, path: .None }
+        match try call.decode<AuditGitArgs>() {
+            .Ok(v) => { args = v }
+            .Err(_) => {}
+        }
+        return run_audit_git_worktrees(launch, args, now)
+    }
+    if name == "plan_move_archive" {
+        return match try call.decode<PlanMoveArchiveArgs>() {
+            .Ok(args) => run_plan_move_archive(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "apply_move_archive" {
+        return match try call.decode<ApplyMoveArchiveArgs>() {
+            .Ok(args) => run_apply_move_archive(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
     if name == "list_local_snapshots" {
         return match try call.decode<ListLocalSnapshotsArgs>() {
             .Ok(args) => run_list_local_snapshots(state.tm, args)
@@ -267,6 +288,30 @@ priv struct DeleteSnapshotArgs {
     date: str
     plan_id: str
     confirm: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AuditGitArgs {
+    roots: Option<Vec<str>> = .None
+    path: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PlanMoveArchiveArgs {
+    source_path: str
+    target_dir: str
+    compress: Option<str> = .None
+    remove_source: Option<bool> = .None
+    verify_sha256: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ApplyMoveArchiveArgs {
+    plan_token: str
+    confirm: bool
 }
 
 @derive(std.Json)
@@ -656,6 +701,50 @@ fn run_explain_disk_usage(mut state: McpState, args: ExplainDiskArgs, now: u32) 
     }
 }
 
+fn run_audit_git_worktrees(launch: McpLaunch, args: AuditGitArgs, now: u32) -> mcp.Tool.Result needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.os.Libc, std.tasks.Tasks, Folder, std.sys.Clock } {
+    match audit_git_worktrees(launch, args.roots, args.path, now) {
+        .Ok(report) => tool_json_summary(report.clone(), summarize_audit_git_worktrees(report)),
+        .Err(problem) => mcp.Tool.Result.error(problem),
+    }
+}
+
+fn run_plan_move_archive(mut state: McpState, args: PlanMoveArchiveArgs, now: u32) -> mcp.Tool.Result needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, Volume } {
+    let backup = move_plan_store_copy(state.move_plans)
+    match plan_move_archive(
+        state.launch,
+        move state.move_plans,
+        args.source_path,
+        args.target_dir,
+        args.compress ?? "none",
+        args.remove_source ?? false,
+        args.verify_sha256 ?? true,
+        now,
+    ) {
+        .Ok((plan, store)) => {
+            state.move_plans = store
+            tool_json_summary(plan.clone(), summarize_plan_move_archive(plan))
+        }
+        .Err(problem) => {
+            state.move_plans = backup
+            mcp.Tool.Result.error(problem)
+        }
+    }
+}
+
+fn run_apply_move_archive(mut state: McpState, args: ApplyMoveArchiveArgs, now: u32) -> mcp.Tool.Result needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, Volume } {
+    let backup = move_plan_store_copy(state.move_plans)
+    match apply_move_archive(state.launch, move state.move_plans, args.plan_token, args.confirm, now) {
+        .Ok((out, store)) => {
+            state.move_plans = store
+            tool_json_summary(out.clone(), summarize_apply_move_archive(out))
+        }
+        .Err(problem) => {
+            state.move_plans = backup
+            mcp.Tool.Result.error(problem)
+        }
+    }
+}
+
 fn run_list_local_snapshots(tm: TmutilBackend, args: ListLocalSnapshotsArgs) -> mcp.Tool.Result needs { std.sys.Process } {
     let vol = args.volume ?? ""
     let rows = tmutil_list_backend(tm, vol)
@@ -751,6 +840,12 @@ pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
             mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"refresh\":{\"type\":\"boolean\"}$mode_enum},\"required\":[\"path\"]}")?,
             "Explain disk usage",
         ),
+        tool_read(
+            "audit_git_worktrees",
+            "Read-only audit of git repositories and worktrees under granted roots.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"roots":{"type":"array","items":{"type":"string"}},"path":{"type":"string"}}}"#)?,
+            "Audit git worktrees",
+        ),
     ]
     if launch.allow_delete {
         tools.push(tool_read(
@@ -766,6 +861,22 @@ pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
                 r#"{"type":"object","properties":{"plan_id":{"type":"string"},"confirm":{"type":"string"},"method":{"type":"string"}},"required":["plan_id","confirm"]}"#,
             )?,
             "Apply cleanup",
+        ))
+        tools.push(tool_read(
+            "plan_move_archive",
+            "Plan a verified copy or zstd archive; mint a short-lived plan_token.",
+            mcp.Schema.parse(
+                r#"{"type":"object","properties":{"source_path":{"type":"string"},"target_dir":{"type":"string"},"compress":{"type":"string","enum":["none","zstd"]},"remove_source":{"type":"boolean"},"verify_sha256":{"type":"boolean"}},"required":["source_path","target_dir"]}"#,
+            )?,
+            "Plan move or archive",
+        ))
+        tools.push(tool_destructive(
+            "apply_move_archive",
+            "Apply a move/archive plan after confirm=true. Secrets are never copied; source removal keeps skipped secret files.",
+            mcp.Schema.parse(
+                r#"{"type":"object","properties":{"plan_token":{"type":"string"},"confirm":{"type":"boolean"}},"required":["plan_token","confirm"]}"#,
+            )?,
+            "Apply move or archive",
         ))
         if launch.allow_snapshot_delete {
             tools.push(tool_destructive(

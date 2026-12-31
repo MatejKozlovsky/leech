@@ -80,6 +80,7 @@ pub fn drive_session(
 ) -> Result<Vec<str>, str> needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
     let now = seconds_now()
     state.plans = prune_expired_plans(state.plans, now)
+    state.move_plans = prune_expired_move_plans(state.move_plans, now)
     let out: Vec<str> = []
   if session.feed(body) is .Some(ev) {
         handle_event(mut session, mut state, move ev)

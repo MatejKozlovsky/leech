@@ -370,4 +370,368 @@ test "MCP catalog lists get_policy and explain_disk_usage as read-only" {
     let text = lines.into_str_lossy()
     assert text.contains("get_policy")
     assert text.contains("explain_disk_usage")
+    assert text.contains("audit_git_worktrees")
+    assert !text.contains("plan_move_archive")
+}
+
+fn ops_botscratch_available() -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("/Volumes/BotScratch/disk-saver") ?? false
+}
+
+fn ops_botscratch_root(tag: str) -> Result<str, str> needs { std.sys.Fs } {
+    let root = "/Volumes/BotScratch/disk-saver/.leech-test-tmp-$tag"
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => return .Err("cannot create test root") }
+    .Ok(root)
+}
+
+fn ops_cleanup_botscratch(root: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(root) catch { std.sys.IoError { .. } => () }
+}
+
+fn ops_git(args: Vec<str>) -> str needs { std.sys.Process } {
+    run_tool(if std.os.target_os() == 1 { "/usr/bin/git" } else { "git" }, args)
+}
+
+fn ops_sha256(path: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    match file_sha256(path) {
+        .Ok(v) => v
+        .Err(_) => ""
+    }
+}
+
+fn run_tool_stdout(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status is .Code { code: 0 } { return out.stdout }
+        ""
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+fn check_git_audit(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, Folder, std.sys.FsSys, std.sys.Env, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let main = "$root/main"
+    let side = "$root/side"
+    if ops_git(["init", "-q", "-b", "main", main.clone()]) != "" { return .Err("git init failed") }
+    std.sys.Fs.write("$main/.gitignore", std.bytes.of_str("node_modules\n"))?
+    if ops_git(["-C", main.clone(), "add", ".gitignore"]) != "" { return .Err("git add gitignore failed") }
+    if ops_git(["-C", main.clone(), "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "base"]) != "" { return .Err("git commit failed") }
+    if ops_git(["-C", main.clone(), "checkout", "-qb", "feature"]) != "" { return .Err("git checkout feature failed") }
+    std.sys.Fs.write("$main/feature.txt", std.bytes.of_str("feature"))?
+    if ops_git(["-C", main.clone(), "add", "feature.txt"]) != "" { return .Err("git add failed") }
+    if ops_git(["-C", main.clone(), "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "feature"]) != "" { return .Err("git feature commit failed") }
+    if ops_git(["-C", main.clone(), "checkout", "-q", "main"]) != "" { return .Err("git checkout main failed") }
+    if ops_git(["-C", main.clone(), "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "merge", "-q", "feature"]) != "" { return .Err("git merge failed") }
+    if ops_git(["-C", main.clone(), "worktree", "add", "-q", side.clone(), "feature"]) != "" { return .Err("git worktree add failed") }
+    std.sys.Fs.make_dir_all("$root/shared-modules")?
+    std.sys.Fs.write("$root/shared-modules/pkg.js", std.bytes.of_str("ok"))?
+    if std.os.target_os() != 2 { std.sys.Fs.symlink("$root/shared-modules", "$side/node_modules")? }
+    std.sys.Fs.write("$side/dirty.txt", std.bytes.of_str("dirty"))?
+    let read = ReadRoots.new()
+    if ReadRoots.add(mut read, root) is .Err(problem) { return .Err(problem) }
+    let launch = McpLaunch {
+        read,
+        write: WriteRoots.new(),
+        state_dir: "$root/state",
+        protect: [],
+        allow_delete: false,
+        allow_permanent_delete: false,
+        allow_snapshot_delete: false,
+    }
+    std.sys.Fs.make_dir_all(launch.state_dir)?
+    let dirty_report = match audit_git_worktrees(launch, .None, .Some(root.clone()), 1_900_000_300) {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    let dirty_side: Option<GitWorktreeAudit> = .None
+    let main_row: Option<GitWorktreeAudit> = .None
+    for row in dirty_report.worktrees {
+        if row.path.contains("/side") { dirty_side = .Some(row.clone()) }
+        if row.path.contains("/main") { main_row = .Some(row.clone()) }
+    }
+    let side_dirty = dirty_side ?? return .Err("missing dirty side worktree count=${dirty_report.worktrees.len()}")
+    if !side_dirty.is_worktree { return .Err("side is not a worktree") }
+    if !side_dirty.is_dirty { return .Err("side is not dirty") }
+    if side_dirty.size_bytes == 0 { return .Err("side size is 0") }
+    if side_dirty.owner == "" { return .Err("side owner empty") }
+    if side_dirty.safe_to_clean_hint { return .Err("dirty side marked safe") }
+    let saw_nm = false
+    for dep in side_dirty.symlink_dependencies {
+        if dep.kind == "node_modules" || dep.link_path.ends_with("node_modules") { saw_nm = true }
+    }
+    if std.os.target_os() != 2 && !saw_nm { return .Err("missing node_modules symlink") }
+    let main_audit = main_row ?? return .Err("missing main checkout")
+    if main_audit.is_worktree { return .Err("main marked worktree") }
+    if main_audit.is_merged { return .Err("main marked merged") }
+    let _ = std.sys.Fs.remove("$side/dirty.txt") catch { std.sys.IoError { .. } => () }
+    if ops_git(["-C", main.clone(), "update-ref", "refs/remotes/origin/main", "HEAD"]) != "" { return .Err("update-ref failed") }
+    if ops_git(["-C", side.clone(), "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "ahead", "--allow-empty"]) != "" { return .Err("ahead commit failed") }
+    let ahead_report = match audit_git_worktrees(launch, .Some([root.clone()]), .None, 1_900_000_301) {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    let ahead_side: Option<GitWorktreeAudit> = .None
+    for row in ahead_report.worktrees {
+        if row.path.contains("/side") { ahead_side = .Some(row.clone()) }
+    }
+    let side_ahead = ahead_side ?? return .Err("missing ahead worktree")
+    if side_ahead.is_dirty { return .Err("ahead side still dirty") }
+    if side_ahead.unpushed_commits < 1 { return .Err("unpushed count ${side_ahead.unpushed_commits}") }
+    if ops_git(["-C", main.clone(), "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "merge", "-q", "feature"]) != "" { return .Err("merge ahead failed") }
+    if ops_git(["-C", main.clone(), "update-ref", "refs/remotes/origin/main", "HEAD"]) != "" { return .Err("update-ref merged failed") }
+    let merged_report = match audit_git_worktrees(launch, .None, .Some(root.clone()), 1_900_000_302) {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    let merged_side: Option<GitWorktreeAudit> = .None
+    for row in merged_report.worktrees {
+        if row.path.contains("/side") { merged_side = .Some(row.clone()) }
+    }
+    let side_merged = merged_side ?? return .Err("missing merged worktree")
+    if !side_merged.is_merged { return .Err("side not merged branch=${side_merged.branch}") }
+    if side_merged.unpushed_commits != 0 { return .Err("merged still unpushed") }
+    if side_merged.is_dirty { return .Err("merged side dirty") }
+    .Ok(())
+}
+
+test "audit_git_worktrees reports dirty, unpushed, merged, symlink, size, and owner" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("git-audit") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            match check_git_audit(root)? {
+                .Ok(()) => {}
+                .Err(_) => { assert false; return }
+            }
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-git-audit")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            match check_git_audit(dir.path())? {
+                .Ok(()) => {}
+                .Err(_) => { assert false; return }
+            }
+        }
+    }
+}
+
+fn check_git_bundle_cleanup(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, Folder, std.sys.FsSys, std.sys.Env, std.tasks.Tasks, std.sys.Clock, Volume } fails { std.sys.IoError } {
+    let main = "$root/main"
+    let side = "$root/side"
+    if ops_git(["init", "-q", "-b", "main", main.clone()]) != "" { return .Err("git init failed") }
+    if ops_git(["-C", main.clone(), "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "base", "--allow-empty"]) != "" { return .Err("git commit failed") }
+    if ops_git(["-C", main.clone(), "worktree", "add", "-qb", "side", side.clone()]) != "" { return .Err("git worktree add failed") }
+    let write = WriteRoots.new()
+    if WriteRoots.add(mut write, root) is .Err(problem) { return .Err(problem) }
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let launch = McpLaunch {
+        read: ReadRoots.new(),
+        write,
+        state_dir: state_dir.clone(),
+        protect: [],
+        allow_delete: true,
+        allow_permanent_delete: true,
+        allow_snapshot_delete: false,
+    }
+    let now: u32 = 1_900_000_400
+    let (plan_res, _) = plan_cleanup(launch, PlanStore { plans: [] }, ScanCache {}, [side.clone()], "delete", now, .Real)
+    let (plan, store) = match plan_res {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    if plan.items.len() != 1 || !plan.items[0].requires_git_bundle || !plan.items[0].backup_bundle_path.contains("git-bundles") {
+        return .Err("plan missing git bundle")
+    }
+    match apply_cleanup(launch, move store, plan.plan_id, plan.confirm_phrase, true, now, .Real) {
+        .Ok((out, _)) => {
+            if out.items.len() != 1 || !out.items[0].ok || out.backup_bundle_paths.len() != 1 { return .Err("apply cleanup failed") }
+            let bundle = out.backup_bundle_paths[0].clone()
+            if !(std.sys.Fs.exists(bundle) ?? false) { return .Err("bundle missing") }
+            let raw = std.sys.Fs.read(bundle) ?? []
+            if raw.len() == 0 { return .Err("bundle empty") }
+            if ops_git(["bundle", "verify", bundle]) != "" { return .Err("bundle verify failed") }
+            if std.sys.Fs.exists(side) ?? false { return .Err("worktree still present") }
+            .Ok(())
+        }
+        .Err(problem) => .Err(problem)
+    }
+}
+
+test "plan_cleanup and apply_cleanup bundle a git worktree before removal" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("git-bundle") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_git_bundle_cleanup(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-git-bundle")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_git_bundle_cleanup(dir.path())? is .Ok(_)
+        }
+    }
+}
+
+fn check_plain_move(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, Folder, std.sys.FsSys, std.sys.Env, Volume } fails { std.sys.IoError } {
+    let source = "$root/source"
+    let target = "$root/target"
+    std.sys.Fs.make_dir_all(source)?
+    std.sys.Fs.make_dir_all(target)?
+    std.sys.Fs.write("$source/hello.txt", std.bytes.of_str("hello-move"))?
+    std.sys.Fs.write("$source/.env", std.bytes.of_str("dummy-env"))?
+    std.sys.Fs.write("$source/foo.key", std.bytes.of_str("dummy-key"))?
+    let read = ReadRoots.new()
+    if ReadRoots.add(mut read, root) is .Err(problem) { return .Err(problem) }
+    let write = WriteRoots.new()
+    if WriteRoots.add(mut write, root) is .Err(problem) { return .Err(problem) }
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let launch = McpLaunch {
+        read,
+        write,
+        state_dir: state_dir.clone(),
+        protect: [],
+        allow_delete: true,
+        allow_permanent_delete: true,
+        allow_snapshot_delete: false,
+    }
+    let now: u32 = 1_900_000_500
+    let plan = match plan_move_archive(launch, MovePlanStore { plans: [] }, source.clone(), target.clone(), "none", false, true, now) {
+        .Ok((p, _)) => p
+        .Err(problem) => return .Err(problem)
+    }
+    if plan.file_count != 1 || plan.skipped_secrets.len() != 2 { return .Err("plan scan mismatch") }
+    if plan.target_encrypted != .Some(true) && plan.unencrypted_target_warning is .None { return .Err("missing unencrypted warning") }
+    match apply_move_archive(launch, MovePlanStore { plans: [plan.clone()] }, plan.plan_token, true, now) {
+        .Ok((out, _)) => {
+            if !out.ok || !out.verified { return .Err("plain apply failed") }
+        }
+        .Err(problem) => return .Err(problem)
+    }
+    if !(std.sys.Fs.exists("$target/source/hello.txt") ?? false) { return .Err("copied file missing") }
+    if std.sys.Fs.exists("$target/source/.env") ?? false { return .Err(".env was copied") }
+    if std.sys.Fs.exists("$target/source/foo.key") ?? false { return .Err("foo.key was copied") }
+    if ops_sha256("$source/hello.txt") != ops_sha256("$target/source/hello.txt") { return .Err("sha256 mismatch") }
+    if !(std.sys.Fs.exists("$source/hello.txt") ?? false) { return .Err("source removed too early") }
+    let target2 = "$root/target2"
+    std.sys.Fs.make_dir_all(target2)?
+    let plan2 = match plan_move_archive(launch, MovePlanStore { plans: [] }, source.clone(), target2.clone(), "none", true, true, now + 1) {
+        .Ok((p, _)) => p
+        .Err(problem) => return .Err(problem)
+    }
+    match apply_move_archive(launch, MovePlanStore { plans: [plan2.clone()] }, plan2.plan_token, true, now + 1) {
+        .Ok((out, _)) => {
+            if !out.ok || !out.source_retained_due_to_secrets || out.source_removed { return .Err("secret retention mismatch") }
+        }
+        .Err(problem) => return .Err(problem)
+    }
+    if !(std.sys.Fs.exists("$source/.env") ?? false) || !(std.sys.Fs.exists("$source/foo.key") ?? false) { return .Err("secrets were destroyed") }
+    if std.sys.Fs.exists("$source/hello.txt") ?? false { return .Err("copied source file still present") }
+    if !(std.sys.Fs.exists("$target2/source/hello.txt") ?? false) { return .Err("second copy missing") }
+    if std.sys.Fs.exists("$target2/source/.env") ?? false { return .Err("secret copied on remove_source") }
+    let audit = std.sys.Fs.read("$state_dir/audit.jsonl") ?? []
+    if audit.len() == 0 { return .Err("missing audit log") }
+    .Ok(())
+}
+
+test "plan_move_archive skips secrets, verifies sha256, and retains secrets on source removal" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("move-plain") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_plain_move(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-move-plain")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_plain_move(dir.path())? is .Ok(_)
+        }
+    }
+}
+
+fn check_zstd_move(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, Folder, std.sys.FsSys, std.sys.Env, Volume } fails { std.sys.IoError } {
+    if find_zstd_bin() is .None { return .Ok(()) }
+    let source = "$root/payload"
+    let target = "$root/archives"
+    std.sys.Fs.make_dir_all(source)?
+    std.sys.Fs.make_dir_all(target)?
+    std.sys.Fs.write("$source/notes.txt", std.bytes.of_str("archive-me"))?
+    std.sys.Fs.write("$source/.env", std.bytes.of_str("dummy-env"))?
+    let read = ReadRoots.new()
+    if ReadRoots.add(mut read, root) is .Err(problem) { return .Err(problem) }
+    let write = WriteRoots.new()
+    if WriteRoots.add(mut write, root) is .Err(problem) { return .Err(problem) }
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let launch = McpLaunch {
+        read,
+        write,
+        state_dir,
+        protect: [],
+        allow_delete: true,
+        allow_permanent_delete: false,
+        allow_snapshot_delete: false,
+    }
+    let now: u32 = 1_900_000_600
+    let plan = match plan_move_archive(launch, MovePlanStore { plans: [] }, source.clone(), target.clone(), "zstd", false, true, now) {
+        .Ok((p, _)) => p
+        .Err(problem) => return .Err(problem)
+    }
+    if !plan.destination_path.ends_with(".tar.zst") { return .Err("destination is not tar.zst") }
+    let out = match apply_move_archive(launch, MovePlanStore { plans: [plan.clone()] }, plan.plan_token, true, now) {
+        .Ok((v, _)) => v
+        .Err(problem) => return .Err(problem)
+    }
+    if !out.ok || !out.verified || out.archive_sha256 is .None { return .Err("zstd apply mismatch") }
+    if !(std.sys.Fs.exists(plan.destination_path) ?? false) { return .Err("archive missing") }
+    if !(std.sys.Fs.exists("${plan.destination_path}.sha256") ?? false) { return .Err("sidecar missing") }
+    let zstd = find_zstd_bin() ?? "zstd"
+    let tar_path = "$root/check.tar"
+    if run_tool(zstd, ["-d", "-f", "-q", plan.destination_path.clone(), "-o", tar_path.clone()]) != "" { return .Err("zstd decompress failed") }
+    let listing = run_tool_stdout(if std.os.target_os() == 1 { "/usr/bin/tar" } else { "tar" }, ["-tf", tar_path])
+    if !listing.contains("notes.txt") || listing.contains(".env") { return .Err("archive listing mismatch") }
+    .Ok(())
+}
+
+test "plan_move_archive zstd excludes secrets and returns archive_sha256" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("move-zstd") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_zstd_move(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-move-zstd")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_zstd_move(dir.path())? is .Ok(_)
+        }
+    }
+}
+
+test "encryption plist parser and move catalog flags" {
+    let encrypted = "<plist><dict><key>FileVault</key><false/><key>Encryption</key><true/></dict></plist>"
+    assert encryption_from_diskutil_plist(encrypted) == .Some(true)
+    let plain = "<plist><dict><key>FileVault</key><false/><key>Encryption</key><false/></dict></plist>"
+    assert encryption_from_diskutil_plist(plain) == .Some(false)
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: true, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let catalog = build_mcp_catalog(launch)?
+    let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+    let _ = session.take_outbound()
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    let lines = std.bytes.Bytes.new()
+    for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())) }
+    let text = lines.into_str_lossy()
+    assert text.contains("plan_move_archive")
+    assert text.contains("apply_move_archive")
 }

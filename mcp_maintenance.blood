@@ -319,6 +319,8 @@ pub struct PlanItem {
     pub is_directory: bool = false
     pub method: str
     pub snapshot_date: Option<str>
+    pub requires_git_bundle: bool = false
+    pub backup_bundle_path: str = ""
 }
 
 priv struct PlanPathMeta {
@@ -395,6 +397,8 @@ pub fn plan_cleanup(
             .Ok(v) => v
             .Err(problem) => { rejected.push("$raw: $problem"); continue }
         }
+        let git_checkout = path_is_git_checkout(raw)
+        let bundle_path = if git_checkout { planned_git_bundle_path(launch.state_dir, raw.clone(), now, accepted.len()) } else { "" }
         accepted.push(PlanItem {
             path: raw.clone(),
             bytes: plan_meta.bytes,
@@ -404,6 +408,8 @@ pub fn plan_cleanup(
             is_directory: plan_meta.is_directory,
             method: method.clone(),
             snapshot_date: .None,
+            requires_git_bundle: git_checkout,
+            backup_bundle_path: bundle_path,
         })
     }
     if accepted.is_empty() { return (.Err("no valid plan items"), cache_work) }
@@ -560,6 +566,7 @@ pub struct ApplyCleanupResult {
     pub free_before: u64
     pub free_after: u64
     pub items: Vec<ApplyItemResult>
+    pub backup_bundle_paths: Vec<str> = []
 }
 
 pub fn apply_cleanup(
@@ -579,6 +586,7 @@ pub fn apply_cleanup(
     let free_before = space_of("/").free
     let moved: u64 = 0
     let results: Vec<ApplyItemResult> = []
+    let bundles: Vec<str> = []
     for it in stored.plan.items {
         if it.method == "snapshot" {
             results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: "snapshot deletes use delete_local_snapshot", bytes: 0 })
@@ -600,6 +608,19 @@ pub fn apply_cleanup(
             }
             continue
         }
+        if it.requires_git_bundle {
+            match create_git_head_bundle(it.path.clone(), it.backup_bundle_path.clone()) {
+                .Ok(()) => bundles.push(it.backup_bundle_path.clone())
+                .Err(problem) => {
+                    results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: problem, bytes: it.bytes })
+                    match append_audit(launch.state_dir, now, it.path.clone(), it.bytes, 0, false) catch { std.sys.IoError { .. } => .Err("audit io") } {
+                        .Ok(()) => {}
+                        .Err(_) => {}
+                    }
+                    continue
+                }
+            }
+        }
         let ok = apply_plan_item(it, permanent, tm)
         if ok { moved += it.bytes }
         results.push(ApplyItemResult { path: it.path.clone(), ok, message: apply_message(ok), bytes: it.bytes })
@@ -611,7 +632,7 @@ pub fn apply_cleanup(
     let plans = remove_plan_at(store.plans, idx)
     let free_after = space_of("/").free
     let freed = if free_after > free_before { free_after - free_before } else { 0 }
-    return .Ok((ApplyCleanupResult { plan_id: plan_id.clone(), moved_bytes: moved, freed_bytes: freed, free_before, free_after, items: results }, PlanStore { plans }))
+    return .Ok((ApplyCleanupResult { plan_id: plan_id.clone(), moved_bytes: moved, freed_bytes: freed, free_before, free_after, items: results, backup_bundle_paths: bundles }, PlanStore { plans }))
 }
 
 fn remove_plan_at(plans: Vec<StoredPlan>, skip: u64) -> Vec<StoredPlan> {
@@ -778,6 +799,11 @@ pub fn summarize_plan(plan: PlanCleanupResult) -> str {
         summary.push(" (${plan.rejected.len()} rejected)")
     }
     summary.push("\nConfirm: \"${plan.confirm_phrase}\" within 10 minutes")
+    for it in plan.items {
+        if it.requires_git_bundle {
+            summary.push("\nGit bundle backup: ${it.backup_bundle_path}")
+        }
+    }
     summary
 }
 
@@ -825,8 +851,9 @@ pub fn summarize_disk_status(st: DiskStatus) -> str {
 }
 
 pub fn summarize_apply_cleanup(out: ApplyCleanupResult, used_trash: bool) -> str {
+    let bundle_note = if out.backup_bundle_paths.is_empty() { "" } else { "; ${out.backup_bundle_paths.len()} git bundle backup(s)" }
     if used_trash {
-        return "Applied plan ${out.plan_id}: moved ${size_text(out.moved_bytes)} to Trash (space is freed after emptying Trash)"
+        return "Applied plan ${out.plan_id}: moved ${size_text(out.moved_bytes)} to Trash (space is freed after emptying Trash)$bundle_note"
     }
-    "Applied plan ${out.plan_id}: freed ${size_text(out.freed_bytes)}"
+    "Applied plan ${out.plan_id}: freed ${size_text(out.freed_bytes)}$bundle_note"
 }
