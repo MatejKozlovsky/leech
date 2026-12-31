@@ -69,7 +69,7 @@ On macOS, Leech can refresh in-process cache entries and on-disk snapshots using
 - **In-process cache**: `acquire_scan` still uses `cache_take` / `cache_put` keyed by `scan_root`. A hit returns the cached tree (`mode_used: "cache"`). On miss or `refresh`, incremental work patches the prior `CachedScan` `Disk` when a baseline exists, then writes the updated entry back (never bypassing the cache).
 - **Persisted baseline**: Snapshot JSON (v2) stores `fsevents_last_id`, volume UUID, persistence flag, optional `disk_tree_file` (`.tree.json` beside the snapshot), and `scan_mode_used`. Incremental rescans load the latest bundle when no in-memory prior exists.
 - **MCP `mode`** on scan tools: `auto` (default), `incremental`, or `full`. Optional `verify: true` runs a shadow full scan and reports `verify_drift_bytes` in diagnostics.
-- **Fallbacks** to full scan include: non-macOS, missing baseline, snapshot older than `--incremental-max-age-days` (default **7**), FSEvents unavailable, volume UUID change, kernel/user dropped events, `MustScanSubDirs`, or non-persistent volume flags.
+- **Fallbacks** to full scan include: non-macOS, missing baseline, snapshot older than `--incremental-max-age-days` (default **7**), FSEvents unavailable, volume UUID change, kernel/user dropped events, `MustScanSubDirs`, or non-persistent volume flags. Each fallback sets `fallback_reason` and a human-readable `fsevents_error_detail` (native collect failures use `fallback_reason: "fsevents_error"` plus the collect error text).
 - **Full Disk Access**: Native FSEvents collection needs macOS permission to read change streams on the granted roots (same class of access as indexing tools).
 
 CLI timing without MCP:
@@ -113,7 +113,7 @@ Save to `~/Library/LaunchAgents/com.github.cyriltovena.leech.mcp.plist`, then `l
 
 Every read-only tool carries MCP annotations: `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, plus a human `title`.
 
-Scan-related tools return `scanned_at_unix`, `from_cache`, and diagnostics (`mode_used`, `fallback_reason`, `changed_dirs`, `rescanned_bytes`, `fsevents_last_id`, optional `verify_drift_bytes`). Persisted snapshots live under the state dir (default: `~/Library/Application Support/com.github.cyriltovena.leech/mcp-snapshots` on macOS, XDG state on Linux, `%LOCALAPPDATA%` on Windows), pruned to ~30 JSON files per scan root.
+Scan-related tools return `scanned_at_unix`, `from_cache`, and diagnostics (`mode_used`, `fallback_reason`, `fsevents_error_detail`, `changed_dirs`, `rescanned_bytes`, `fsevents_last_id`, optional `verify_drift_bytes`). Persisted snapshots live under the state dir (default: `~/Library/Application Support/com.github.cyriltovena.leech/mcp-snapshots` on macOS, XDG state on Linux, `%LOCALAPPDATA%` on Windows), pruned to ~30 JSON files per scan root.
 
 ### Gated destructive (flags required)
 

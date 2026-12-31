@@ -25,12 +25,37 @@ pub struct ScanDiagnostics {
     pub verify_drift_bytes: Option<i64> = .None
 }
 
+pub fn fsevents_fallback_detail(reason: str) -> str {
+    match reason {
+        "SnapshotTooOld" => "baseline snapshot is older than --incremental-max-age-days"
+        "NoFSEventsBaseline" => "baseline snapshot has no fsevents_last_id"
+        "NoFSEventsUuid" => "baseline snapshot has no FSEvents volume UUID"
+        "VolumeFSEventsNotPersistent" => "volume does not keep a persistent FSEvents journal"
+        "FSEventsUnavailable" => "FSEvents collection is unavailable for this platform or root"
+        "FSEventsUuidChanged" => "volume FSEvents UUID changed since the baseline scan"
+        "UserDropped" => "FSEvents user-dropped flag; event history is incomplete"
+        "KernelDropped" => "FSEvents kernel-dropped flag; event history is incomplete"
+        "RootChanged" => "FSEvents watched root changed since the baseline scan"
+        "Mount" => "a volume was mounted under the watched root"
+        "Unmount" => "a volume was unmounted under the watched root"
+        "MustScanSubDirs" => "FSEvents MustScanSubDirs; a full rescan is required"
+        "NoSnapshot" => "no persisted scan snapshot exists for this root"
+        "SnapshotReadFailed" => "baseline snapshot JSON could not be read"
+        "invalid snapshot json" => "baseline snapshot JSON is invalid"
+        "SnapshotRootMismatch" => "baseline snapshot root does not match the requested scan root"
+        "IncrementalScanUnsupportedPlatform" => "incremental FSEvents scans are only available on macOS"
+        other => other.clone(),
+    }
+}
+
 pub fn fsevents_fallback_diag(reason: str) -> (str, Option<str>) {
     let prefix = "fsevents_error:"
     if reason.starts_with(prefix) {
-        return ("fsevents_error", .Some(reason[prefix.len()..reason.len()].clone()))
+        let native = reason[prefix.len()..reason.len()].clone()
+        let detail = if native == "" { "FSEvents native collect failed" } else { native }
+        return ("fsevents_error", .Some(detail))
     }
-    (reason.clone(), .None)
+    (reason.clone(), .Some(fsevents_fallback_detail(reason)))
 }
 
 pub struct IncrementalConfig {
@@ -66,7 +91,7 @@ pub fn finish_scan_configured(
         }
         .Incremental if !can_incremental => {
             let (disk, ms) = finish_scan_disk(scan_root, now)
-            return (disk, ms, ScanDiagnostics { mode_used: "full", fallback_reason: .Some("IncrementalScanUnsupportedPlatform"), ..ScanDiagnostics {} })
+            return (disk, ms, ScanDiagnostics { mode_used: "full", fallback_reason: .Some("IncrementalScanUnsupportedPlatform"), fsevents_error_detail: .Some(fsevents_fallback_detail("IncrementalScanUnsupportedPlatform")), ..ScanDiagnostics {} })
         }
         .Auto if !can_incremental => {
             let (disk, ms) = finish_scan_disk(scan_root, now)

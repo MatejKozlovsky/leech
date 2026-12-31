@@ -98,6 +98,40 @@ test "a file created directly in the scan root still rescans the root" {
     }
 }
 
+test "incremental fallback diagnostics explain every fallback reason" {
+    let reasons = [
+        "SnapshotTooOld",
+        "NoFSEventsBaseline",
+        "NoFSEventsUuid",
+        "VolumeFSEventsNotPersistent",
+        "FSEventsUnavailable",
+        "FSEventsUuidChanged",
+        "UserDropped",
+        "KernelDropped",
+        "RootChanged",
+        "Mount",
+        "Unmount",
+        "MustScanSubDirs",
+        "NoSnapshot",
+        "SnapshotReadFailed",
+        "invalid snapshot json",
+        "SnapshotRootMismatch",
+        "IncrementalScanUnsupportedPlatform",
+    ]
+    for reason in reasons {
+        let (fb, detail) = fsevents_fallback_diag(reason)
+        assert fb == reason
+        assert detail is .Some(_)
+        match detail {
+            .Some(text) => assert text.len() > 0
+            .None => assert false
+        }
+    }
+    let (fb, detail) = fsevents_fallback_diag("fsevents_error:FSEvents collect failed (rc=2)")
+    assert fb == "fsevents_error"
+    assert detail == .Some("FSEvents collect failed (rc=2)")
+}
+
 priv fn test_inc_opts(move mode: ScanMode) -> AcquireScanOpts {
     AcquireScanOpts { refresh: false, mode, verify: false, backend: .Real }
 }
