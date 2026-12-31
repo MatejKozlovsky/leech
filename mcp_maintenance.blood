@@ -271,8 +271,19 @@ pub struct PlanItem {
     pub path: str
     pub bytes: u64
     pub modified_unix: u32
+    pub stat_dev: u64 = 0
+    pub stat_ino: u64 = 0
+    pub is_directory: bool = false
     pub method: str
     pub snapshot_date: Option<str>
+}
+
+priv struct PlanPathMeta {
+    bytes: u64
+    modified_unix: u32
+    stat_dev: u64
+    stat_ino: u64
+    is_directory: bool
 }
 
 @derive(std.Json)
@@ -331,14 +342,17 @@ pub fn plan_cleanup(
         if git_dirty(raw) { rejected.push("$raw: git worktree has local changes"); continue }
         let (meta, cache_next) = plan_item_meta(move cache_work, raw.clone(), now, launch)
         cache_work = cache_next
-        let (bytes, modified_unix) = match meta {
+        let plan_meta = match meta {
             .Ok(v) => v
             .Err(problem) => { rejected.push("$raw: $problem"); continue }
         }
         accepted.push(PlanItem {
             path: raw.clone(),
-            bytes,
-            modified_unix,
+            bytes: plan_meta.bytes,
+            modified_unix: plan_meta.modified_unix,
+            stat_dev: plan_meta.stat_dev,
+            stat_ino: plan_meta.stat_ino,
+            is_directory: plan_meta.is_directory,
             method: method.clone(),
             snapshot_date: .None,
         })
@@ -365,25 +379,103 @@ fn cleanup_confirm_phrase(method: str, count: u64) -> str {
     "MOVE $count ITEMS TO TRASH"
 }
 
-fn plan_item_meta(move cache: ScanCache, path: str, now: u32, launch: McpLaunch) -> (Result<(u64, u32), str>, ScanCache) needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
-    let (cached, cache_after) = scan_cache_meta_for_path(move cache, path.clone(), launch, now)
-    if cached is .Some(pair) { return (.Ok(pair), cache_after) }
-    match path_tree_meta(path, now) {
-        .Ok(v) => (.Ok(v), cache_after)
-        .Err(problem) => (.Err(problem), cache_after)
+fn plan_item_meta(move cache: ScanCache, path: str, now: u32, launch: McpLaunch) -> (Result<PlanPathMeta, str>, ScanCache) needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
+    let id = match path_identity(path) {
+        .Ok(v) => v
+        .Err(problem) => return (.Err(problem), cache),
     }
+    if !id.is_directory {
+        return (
+            .Ok(PlanPathMeta {
+                bytes: id.size_bytes,
+                modified_unix: id.modified_unix,
+                stat_dev: id.stat_dev,
+                stat_ino: id.stat_ino,
+                is_directory: false,
+            }),
+            cache,
+        )
+    }
+    let (cached, cache_after) = scan_cache_meta_for_path(move cache, path.clone(), launch, now)
+    let (bytes, newest) = match cached {
+        .Some(pair) => pair
+        .None => match path_tree_meta(path, now) {
+            .Ok(v) => v
+            .Err(problem) => return (.Err(problem), cache_after),
+        }
+    }
+    (
+        .Ok(PlanPathMeta {
+            bytes,
+            modified_unix: newest,
+            stat_dev: id.stat_dev,
+            stat_ino: id.stat_ino,
+            is_directory: true,
+        }),
+        cache_after,
+    )
+}
+
+priv struct PathIdentity {
+    stat_dev: u64
+    stat_ino: u64
+    modified_unix: u32
+    size_bytes: u64
+    is_directory: bool
+}
+
+fn path_identity(path: str) -> Result<PathIdentity, str> needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(path, mut st) != 0 { return .Err("cannot stat") }
+    let mode = std.sys.stat_mode(st)
+    let is_directory = (mode & 0xF000) == 0x4000
+    let size_bytes = if is_directory { 0 } else { std.sys.stat_size(st).to_u64() }
+    .Ok(PathIdentity {
+        stat_dev: std.sys.stat_dev(st),
+        stat_ino: std.sys.stat_ino(st),
+        modified_unix: std.sys.stat_mtime(st).sec.to_u32(),
+        size_bytes,
+        is_directory,
+    })
 }
 
 fn path_tree_meta(path: str, now: u32) -> Result<(u64, u32), str> needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
+    let id = path_identity(path)?
+    if !id.is_directory {
+        return .Ok((id.size_bytes, id.modified_unix))
+    }
     let (d, _) = finish_scan_disk(path, now)
-    .Ok((d.bytes(0), d.nodes[0].newest))
+    let (d, nopt) = disk_node_at(d, path)
+    let node = nopt ?? 0
+    .Ok((d.bytes(node), d.nodes[node.to_u64()].newest))
+}
+
+fn current_plan_meta(path: str, now: u32) -> Result<PlanPathMeta, str> needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
+    let id = path_identity(path)?
+    if !id.is_directory {
+        return .Ok(PlanPathMeta {
+            bytes: id.size_bytes,
+            modified_unix: id.modified_unix,
+            stat_dev: id.stat_dev,
+            stat_ino: id.stat_ino,
+            is_directory: false,
+        })
+    }
+    let (bytes, newest) = path_tree_meta(path, now)?
+    .Ok(PlanPathMeta {
+        bytes,
+        modified_unix: newest,
+        stat_dev: id.stat_dev,
+        stat_ino: id.stat_ino,
+        is_directory: true,
+    })
 }
 
 fn plan_items_hash(items: Vec<PlanItem>) -> str {
     let out = ""
     for it in items {
         if out != "" { out.push("|") }
-        out.push("${it.path}:${it.bytes}:${it.modified_unix}")
+        out.push("${it.path}:${it.bytes}:${it.modified_unix}:${it.stat_dev}:${it.stat_ino}:${it.is_directory}")
     }
     out
 }
@@ -548,11 +640,15 @@ fn find_plan(store: PlanStore, plan_id: str) -> Option<u64> {
 
 fn item_unchanged(it: PlanItem, now: u32) -> bool needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
     if it.method == "snapshot" { return true }
-    let (bytes, mtime) = match path_tree_meta(it.path.clone(), now) {
+    let cur = match current_plan_meta(it.path.clone(), now) {
         .Ok(v) => v
         .Err(_) => return false
     }
-    bytes == it.bytes && mtime == it.modified_unix
+    cur.bytes == it.bytes
+        && cur.modified_unix == it.modified_unix
+        && cur.stat_dev == it.stat_dev
+        && cur.stat_ino == it.stat_ino
+        && cur.is_directory == it.is_directory
 }
 
 fn remove_path(path: str) -> bool needs { std.sys.Fs } {

@@ -378,13 +378,14 @@ pub struct EntryRow {
     pub directory: bool
 }
 
-/// Largest files or immediate child folders under a finished `Disk`.
-pub fn largest_entries(d: Disk, limit: u64, folders: bool, files: bool, min_bytes: u64) -> Vec<EntryRow> {
+/// Largest files or immediate child folders under a finished `Disk` at `scope` (0 = scan root).
+pub fn largest_entries(d: Disk, scope: u32, limit: u64, folders: bool, files: bool, min_bytes: u64) -> Vec<EntryRow> {
     let cap = std.num.max(limit, 1)
+    let root = scope
     let best: Vec<EntryRow> = []
-    if folders && files { collect_largest(d, 0, cap, min_bytes, mut best, true, true) }
-    else if folders { collect_child_folders(d, 0, cap, min_bytes, mut best) }
-    else if files { collect_largest_files(d, 0, cap, min_bytes, mut best) }
+    if folders && files { collect_largest(d, root, cap, min_bytes, mut best, true, true) }
+    else if folders { collect_child_folders(d, root, cap, min_bytes, mut best) }
+    else if files { collect_largest_files(d, root, cap, min_bytes, mut best) }
     best.sort_by { (a: EntryRow, b: EntryRow) -> Ordering => b.bytes.cmp(a.bytes) }
     if best.len() > cap { best.truncate(cap) }
     best

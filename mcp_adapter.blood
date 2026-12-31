@@ -293,6 +293,7 @@ fn run_largest(mut state: McpState, args: LargestToolArgs, now: u32) -> mcp.Tool
             let resolved_path = acq.resolved_path.clone()
             let scanned_at = acq.scanned_at_unix
             let from_cache = acq.from_cache
+            let scope = acq.scope
             let (taken, cache2) = checkout_scan(move state.cache, move acq)
             let entry = match taken {
                 .Ok(v) => v
@@ -310,7 +311,7 @@ fn run_largest(mut state: McpState, args: LargestToolArgs, now: u32) -> mcp.Tool
                 "both" => (true, true)
                 other => return mcp.Tool.Result.error("kind must be folders, files, or both (got $other)")
             }
-            let rows = largest_entries(entry.disk, limit, folders, files, min_bytes)
+            let rows = largest_entries(entry.disk, scope, limit, folders, files, min_bytes)
             state.cache = checkin_scan(move state.cache, cache_key, resolved_path.clone(), move entry, launch, now)
             tool_json_summary(
                 LargestOut { rows: rows.clone(), scanned_at_unix: scanned_at, from_cache },
@@ -371,9 +372,12 @@ fn run_volume(roots: ReadRoots, path: str) -> mcp.Tool.Result needs { std.os.Lib
     tool_json_summary(report.clone(), "Free ${report.free} of ${report.total} on volume for $p")
 }
 
+@derive(std.Json)
+priv struct ListSnapshotsOut { snapshots: Vec<SnapshotMeta> }
+
 fn run_list_snapshots(launch: McpLaunch, args: ListSnapshotsArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
     let metas = list_snapshot_files(launch.state_dir, args.path)
-    tool_json_summary(metas.clone(), "${metas.len()} stored snapshots")
+    tool_json_summary(ListSnapshotsOut { snapshots: metas.clone() }, "${metas.len()} stored snapshots")
 }
 
 fn run_changes_since(mut state: McpState, args: ChangesSinceArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
