@@ -200,8 +200,7 @@ pub struct ReclaimEstimate {
     pub rows: Vec<ReclaimRow>
 }
 
-pub fn reclaim_estimate(move acquired: AcquiredScan, tm: TmutilBackend, limit: u64) -> ReclaimEstimate needs { std.sys.Process } {
-    let disk = acquired.disk
+pub fn reclaim_estimate(mut disk: Disk, acquired: AcquiredScan, tm: TmutilBackend, limit: u64) -> ReclaimEstimate needs { std.sys.Process } {
     let f = Filters { size: 0, age: 0, categories: 0, query: "", trees: false }
     let cleanup = cleanup_candidates(mut disk, f, false)
     let rows = reclaim_rows(cleanup, tm, acquired.resolved_path, limit)

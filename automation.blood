@@ -50,7 +50,15 @@ pub struct McpLaunch {
     pub http_bind: Option<str> = .None
     pub token_file: Option<str> = .None
     pub print_launchd: bool = false
+    /// In-process scan cache TTL (`leech mcp --cache-ttl`, seconds).
+    pub cache_ttl_secs: u32 = DEFAULT_MCP_CACHE_TTL_SECS
+    pub cache_max_entries: u64 = DEFAULT_MCP_CACHE_MAX_ENTRIES
+    pub cache_max_bytes: u64 = DEFAULT_MCP_CACHE_MAX_BYTES
 }
+
+pub const DEFAULT_MCP_CACHE_TTL_SECS: u32 = 900
+pub const DEFAULT_MCP_CACHE_MAX_ENTRIES: u64 = 16
+pub const DEFAULT_MCP_CACHE_MAX_BYTES: u64 = 8_000_000_000
 
 pub fn McpLaunch.clone_for_http(l: McpLaunch) -> McpLaunch {
     let read_roots: Vec<str> = []
@@ -70,6 +78,9 @@ pub fn McpLaunch.clone_for_http(l: McpLaunch) -> McpLaunch {
         http_bind: l.http_bind.clone(),
         token_file: l.token_file.clone(),
         print_launchd: l.print_launchd,
+        cache_ttl_secs: l.cache_ttl_secs,
+        cache_max_entries: l.cache_max_entries,
+        cache_max_bytes: l.cache_max_bytes,
     }
 }
 
@@ -96,6 +107,9 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
     let allow_permanent_delete_flag = false
     let allow_snapshot_delete_flag = false
     let print_launchd_flag = false
+    let cache_ttl_slot: u32 = DEFAULT_MCP_CACHE_TTL_SECS
+    let cache_max_entries_slot: u64 = DEFAULT_MCP_CACHE_MAX_ENTRIES
+    let cache_max_bytes_slot: u64 = DEFAULT_MCP_CACHE_MAX_BYTES
     let i: u64 = 0
     while i < args.len() {
         let flag = args[i]
@@ -149,6 +163,29 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
             i += 1
             continue
         }
+        if flag == "--cache-ttl" {
+            if i + 1 >= args.len() { return .Err("missing value for --cache-ttl") }
+            i += 1
+            let secs = std.num.parse_u64(args[i]) ?? return .Err("invalid --cache-ttl (seconds)")
+            if secs == 0 || secs > 4_294_967_295 { return .Err("invalid --cache-ttl") }
+            cache_ttl_slot = secs.to_u32()
+            i += 1
+            continue
+        }
+        if flag == "--cache-max-entries" {
+            if i + 1 >= args.len() { return .Err("missing value for --cache-max-entries") }
+            i += 1
+            cache_max_entries_slot = std.num.parse_u64(args[i]) ?? return .Err("invalid --cache-max-entries")
+            i += 1
+            continue
+        }
+        if flag == "--cache-max-bytes" {
+            if i + 1 >= args.len() { return .Err("missing value for --cache-max-bytes") }
+            i += 1
+            cache_max_bytes_slot = std.num.parse_u64(args[i]) ?? return .Err("invalid --cache-max-bytes")
+            i += 1
+            continue
+        }
         return .Err("unknown flag: $flag")
     }
     if allow_permanent_delete_flag && !allow_delete_flag { return .Err("--allow-permanent-delete requires --allow-delete") }
@@ -166,6 +203,9 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
         http_bind: http_bind_slot,
         token_file: token_file_slot,
         print_launchd: print_launchd_flag,
+        cache_ttl_secs: cache_ttl_slot,
+        cache_max_entries: cache_max_entries_slot,
+        cache_max_bytes: cache_max_bytes_slot,
     })
 }
 

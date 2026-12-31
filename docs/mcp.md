@@ -45,7 +45,20 @@ leech mcp --http 100.64.0.5:8765 --token-file ~/.config/leech/mcp.token \
 - Clients send `Authorization: Bearer <token>` on every `POST /mcp` request
 - Leech compares tokens in **constant time** and never logs the secret
 - Bind to your Tailscale interface (or `127.0.0.1`) as needed; same confinement flags as stdio
-- One HTTP listener process holds **one shared `McpState`**: scan cache, plan store (10-minute TTL), and the on-disk snapshot index stay alive across connections and `POST` requests. Plans created on one request are valid on later requests until they expire.
+- One HTTP listener process holds **one shared `McpState`**: in-process scan cache (full `Disk` trees), plan store (10-minute TTL), and the on-disk snapshot index stay alive across connections and `POST` requests. Plans created on one request are valid on later requests until they expire.
+
+**Scan cache (stdio and HTTP):**
+
+- Completed scans are stored in memory (full `Disk` result) keyed by scan root.
+- Cache hits (including sub-paths under a cached ancestor) **do not** touch the filesystem unless `refresh: true` on the tool or the entry is older than `--cache-ttl` (default **900** seconds / 15 minutes).
+- LRU eviction bounds memory via `--cache-max-entries` (default **16**) and `--cache-max-bytes` (default **8_000_000_000**, estimated from scanned tree bytes).
+- `ScanCache.scans_started` increments only on real `finish_scan_disk` runs (used in tests).
+
+Example:
+
+```sh
+leech mcp --headless --automation-read-root "$HOME" --cache-ttl 900 --cache-max-entries 8
+```
 
 **Register in Grok Bot (or any remote MCP client):**
 
@@ -137,7 +150,7 @@ Successful or attempted deletes append JSON lines to `$state_dir/audit.jsonl`:
 | `automation.blood` | Roots, launch flags, scan helpers |
 | `mcp_adapter.blood` | Tool catalog, annotations, stdio loop |
 | `mcp_http.blood` | Bearer auth, HTTP `/mcp`, LaunchAgent plist |
-| `mcp_session.blood` | In-process scan cache |
+| `mcp_session.blood` | In-process scan cache (Disk + LRU + TTL) |
 | `mcp_snapshots.blood` | Persisted snapshots and diffs |
 | `mcp_maintenance.blood` | Disk status, reclaim, plans, tmutil, audit |
 
