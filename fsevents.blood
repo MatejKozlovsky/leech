@@ -13,6 +13,7 @@ pub const FLAG_ITEM_REMOVED: u32 = 0x2_0000
 pub const FLAG_ITEM_INODE_META_MOD: u32 = 0x4_0000
 pub const FLAG_ITEM_RENAMED: u32 = 0x8_0000
 pub const FLAG_ITEM_MODIFIED: u32 = 0x10_0000
+pub const FLAG_ITEM_IS_DIR: u32 = 0x20_0000
 
 pub const MAX_FSEVENTS: u64 = 8192
 pub const PATH_BUF: u64 = 4 * 1024 * 1024
@@ -147,6 +148,14 @@ fn decode_event_paths(buf: [u8], lens: [u32], count: u64) -> Vec<RawFsevent> {
     rows
 }
 
+/// macOS exposes the same volume as `/var/...` and `/private/var/...`; FSEvents paths may disagree with scan roots.
+pub fn fsevents_path_identity(path: str) -> str {
+    let p = strip_slash(path)
+    // macOS FSEvents often omits /private; scan roots and TempDir paths may include it.
+    if p.starts_with("/private/") { return p[8..p.len()].clone() }
+    p
+}
+
 pub fn fsevents_dirs_to_rescan(root: str, events: Vec<RawFsevent>, stream_flags: u32) -> Vec<str> needs { std.sys.Fs } {
     let dirs: Vec<str> = []
     for e in events {
@@ -158,7 +167,8 @@ pub fn fsevents_dirs_to_rescan(root: str, events: Vec<RawFsevent>, stream_flags:
             continue
         }
         if (e.flags & (FLAG_ITEM_CREATED | FLAG_ITEM_MODIFIED | FLAG_ITEM_INODE_META_MOD | FLAG_ITEM_RENAMED)) != 0 {
-            dirs.push(if host_path_is_dir(p) { p.clone() } else { parent_dir(p) })
+            let is_dir = (e.flags & FLAG_ITEM_IS_DIR) != 0 || host_path_is_dir(p)
+            dirs.push(if is_dir { p.clone() } else { parent_dir(p) })
         } else if (stream_flags & FLAG_MUST_SCAN_SUBDIRS) != 0 {
             dirs.push(p)
         }
@@ -166,10 +176,9 @@ pub fn fsevents_dirs_to_rescan(root: str, events: Vec<RawFsevent>, stream_flags:
     collapse_scan_dirs(root, dirs)
 }
 
-fn normalize_event_path(root: str, path: str) -> str needs { std.sys.Fs } {
-    let r = strip_slash(root)
-    let p = strip_slash(path)
-    if p.starts_with("/private") { return p[8..p.len()].clone() }
+fn normalize_event_path(root: str, path: str) -> str {
+    let r = fsevents_path_identity(root)
+    let p = fsevents_path_identity(path)
     if p == r || under_root(p, r) { return p }
     ""
 }
@@ -188,10 +197,10 @@ fn host_path_is_dir(p: str) -> bool needs { std.sys.Fs } {
 }
 
 pub fn collapse_scan_dirs(root: str, dirs: Vec<str>) -> Vec<str> {
-    let r = strip_slash(root)
+    let r = fsevents_path_identity(root)
     let uniq: Vec<str> = []
     for d in dirs {
-        let p = strip_slash(d)
+        let p = fsevents_path_identity(d)
         if p == "" || !under_root(p, r) { continue }
         if !uniq.contains(p.clone()) { uniq.push(p) }
     }

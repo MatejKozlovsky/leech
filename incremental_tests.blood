@@ -18,19 +18,26 @@ test "stream_requires_fallback detects dropped events" {
 
 test "fsevents_dirs_to_rescan handles create modify delete rename flags" {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
-        let dir = std.r#test.TempDir.with_prefix("leech-inc")?
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let root = dir.path()
-        std.sys.Fs.make_dir_all("$root/sub")?
-        std.sys.Fs.write("$root/sub/file.txt", Vec.filled<u8>(10, 1))?
+        let root = "/vol/scan"
         let events: Vec<RawFsevent> = [
-            RawFsevent { path: "$root/sub/file.txt", flags: FLAG_ITEM_MODIFIED },
-            RawFsevent { path: "$root/sub/gone.txt", flags: FLAG_ITEM_REMOVED },
-            RawFsevent { path: "$root/sub/newdir", flags: FLAG_ITEM_CREATED | FLAG_ITEM_IS_DIR },
+            RawFsevent { path: "/vol/scan/sub/file.txt", flags: FLAG_ITEM_MODIFIED },
+            RawFsevent { path: "/vol/scan/sub/gone.txt", flags: FLAG_ITEM_REMOVED },
+            RawFsevent { path: "/vol/scan/sub/newdir", flags: FLAG_ITEM_CREATED | FLAG_ITEM_IS_DIR },
         ]
         let dirs = fsevents_dirs_to_rescan(root, events, 0)
-        assert dirs.len() >= 1
+        assert dirs.len() == 1
+        assert dirs[0] == "/vol/scan/sub"
     }
 }
 
-priv const FLAG_ITEM_IS_DIR: u32 = 0x20_0000
+test "fsevents_path_identity aligns private and var scan roots" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let root = "/private/var/leech-root"
+        let events: Vec<RawFsevent> = [
+            RawFsevent { path: "/var/leech-root/sub/changed.bin", flags: FLAG_ITEM_MODIFIED },
+        ]
+        let dirs = fsevents_dirs_to_rescan(root, events, 0)
+        assert dirs.len() == 1
+        assert dirs[0] == "/var/leech-root/sub"
+    }
+}

@@ -178,8 +178,9 @@ fn load_latest_snapshot_bundle(state_dir: str, root: str) -> Result<IncrementalB
 fn dirs_for_events(root: str, events: Vec<RawFsevent>, stream_flags: u32) -> Vec<str> needs { std.sys.Fs } {
     let raw = fsevents_dirs_to_rescan(root, events, stream_flags)
     let out: Vec<str> = []
+    let root_id = fsevents_path_identity(root)
     for p in raw {
-        if p == strip_slash(root) {
+        if p == root_id {
             out.push(p.clone())
             continue
         }
