@@ -1,0 +1,305 @@
+/// Read-only morning-check disk report for MCP `disk_report`.
+namespace leech
+
+pub const DISK_REPORT_DEFAULT_THRESHOLD_GB: u64 = 50
+pub const DISK_REPORT_DEFAULT_LIMIT: u64 = 10
+pub const DISK_REPORT_GIB: u64 = 1_073_741_824
+
+@derive(std.Json)
+pub struct DiskReportUser {
+    pub path: str
+    pub name: str
+    pub bytes: u64
+    pub owner: str
+}
+
+@derive(std.Json)
+pub struct DiskReportCleanup {
+    pub path: str
+    pub category: str
+    pub bytes: u64
+    pub owner: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct DiskReportChanges {
+    pub has_previous: bool
+    pub previous_scanned_at_unix: Option<u32> = .None
+    pub total_delta_bytes: i64
+    pub owner_deltas: Vec<OwnerDelta> = []
+}
+
+@derive(std.Json)
+pub struct DiskReportDfVsDu {
+    pub live_scanned_bytes: u64
+    pub purgeable_bytes: u64
+    pub local_snapshots_count: u64
+    pub unaccounted_gap_bytes: u64
+    pub snapshot_growth_alert: bool
+    pub alert_reason: str
+    pub eligible_snapshots: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct DiskReport {
+    pub path: str
+    pub scanned_at_unix: u32
+    pub from_cache: bool
+    pub mode_used: str
+    pub free_bytes: u64
+    pub total_bytes: u64
+    pub used_bytes: u64
+    pub threshold_gb: u64
+    pub threshold_bytes: u64
+    pub below_threshold: bool
+    pub top_space_users: Vec<DiskReportUser>
+    pub by_owner: Vec<OwnerTotal>
+    pub changes_since_last_report: DiskReportChanges
+    pub df_vs_du: DiskReportDfVsDu
+    pub proposed_cleanups: Vec<DiskReportCleanup>
+    pub policy_skipped_count: u64
+    pub policy_skipped_items: Vec<PolicySkip>
+    pub snapshot_followup: Option<SnapshotFollowup> = .None
+}
+
+@derive(std.Json)
+pub struct LastDiskReport {
+    pub path: str = ""
+    pub scanned_at_unix: u32 = 0
+    pub total_bytes: u64 = 0
+    pub folders: Vec<SnapshotFolder> = []
+    pub by_owner: Vec<OwnerTotal> = []
+}
+
+pub fn gib_threshold_bytes(threshold_gb: u64) -> u64 {
+    threshold_gb.saturating_mul(DISK_REPORT_GIB)
+}
+
+pub fn free_below_threshold(free_bytes: u64, threshold_gb: u64) -> bool {
+    free_bytes < gib_threshold_bytes(threshold_gb)
+}
+
+fn disk_report_basename(path: str) -> str {
+    let mut_len = path.len()
+    while mut_len > 1 && path[mut_len - 1..mut_len] == "/" { mut_len -= 1 }
+    let trimmed = path[0..mut_len]
+    let slash = trimmed.rfind("/") ?? return trimmed.clone()
+    if slash + 1 >= trimmed.len() { return trimmed.clone() }
+    trimmed[slash + 1..trimmed.len()].clone()
+}
+
+fn last_disk_report_path(state_dir: str) -> str { "$state_dir/last-disk-report.json" }
+
+pub fn load_last_disk_report(state_dir: str) -> Option<LastDiskReport> needs { std.sys.Fs } {
+    if state_dir == "" { return .None }
+    let raw = std.sys.Fs.read(last_disk_report_path(state_dir)) catch { std.sys.IoError { .. } => return .None }
+    match try std.json.decode<LastDiskReport>(std.text.from_utf8_lossy(raw)) {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+pub fn save_last_disk_report(state_dir: str, rec: LastDiskReport) needs { std.sys.Fs } {
+    if state_dir == "" { return }
+    let _ = std.sys.Fs.make_dir_all(state_dir) catch { std.sys.IoError { .. } => return }
+    let _ = std.sys.Fs.write(last_disk_report_path(state_dir), std.bytes.of_str(std.json.encode(rec))) catch { std.sys.IoError { .. } => () }
+}
+
+fn snapshot_stub(path: str, scanned_at: u32, total_bytes: u64, folders: Vec<SnapshotFolder>) -> SnapshotRecord {
+    SnapshotRecord {
+        root: path.clone(),
+        scanned_at_unix: scanned_at,
+        scan_ms: 0,
+        total_bytes,
+        bloat_bytes: 0,
+        cleanup_estimate_bytes: 0,
+        trash_estimate_bytes: 0,
+        folders: folders.clone(),
+        cleanup_categories: [],
+    }
+}
+
+pub fn changes_from_last_report(prev: Option<LastDiskReport>, path: str, after: SnapshotRecord, policy: Policy) -> DiskReportChanges needs { std.sys.Env } {
+    if prev is .Some(p) {
+        if p.path == path {
+            let baseline = snapshot_stub(path, p.scanned_at_unix, p.total_bytes, p.folders.clone())
+            return DiskReportChanges {
+                has_previous: true,
+                previous_scanned_at_unix: .Some(p.scanned_at_unix),
+                total_delta_bytes: after.total_bytes.to_i64() - p.total_bytes.to_i64(),
+                owner_deltas: owner_deltas_from_snapshots(baseline, after, policy),
+            }
+        }
+    }
+    DiskReportChanges {
+        has_previous: false,
+        previous_scanned_at_unix: .None,
+        total_delta_bytes: 0,
+        owner_deltas: [],
+    }
+}
+
+fn users_from_entries(rows: Vec<EntryRow>) -> Vec<DiskReportUser> {
+    let out: Vec<DiskReportUser> = []
+    for r in rows {
+        out.push(DiskReportUser {
+            path: r.path.clone(),
+            name: disk_report_basename(r.path),
+            bytes: r.bytes,
+            owner: if r.owner == "" { "unknown" } else { r.owner.clone() },
+        })
+    }
+    out
+}
+
+fn proposed_from_cleanup(rows: Vec<CleanupRow>, policy: Policy, limit: u64) -> (Vec<DiskReportCleanup>, Vec<PolicySkip>) needs { std.sys.Env } {
+    let proposed: Vec<DiskReportCleanup> = []
+    let skipped: Vec<PolicySkip> = []
+    for c in rows {
+        if !c.matched { continue }
+        if policy_block_reason(c.path, policy) is .Some(why) {
+            skipped.push(PolicySkip { path: c.path.clone(), reason: why.clone(), kind: "cleanup" })
+            continue
+        }
+        if c.inspect_only || !c.removable { continue }
+        if proposed.len() >= limit { continue }
+        proposed.push(DiskReportCleanup {
+            path: c.path.clone(),
+            category: c.category.clone(),
+            bytes: c.bytes,
+            owner: attribute_owner(c.path, policy),
+            reason: c.reason.clone(),
+        })
+    }
+    (proposed, skipped)
+}
+
+pub fn assemble_disk_report(
+    mut disk: Disk,
+    path: str,
+    scope: u32,
+    scanned_at: u32,
+    from_cache: bool,
+    mode_used: str,
+    scan_ms: u64,
+    threshold_gb: u64,
+    limit: u64,
+    policy: Policy,
+    tm: TmutilBackend,
+    state_dir: str,
+    now: u32,
+) -> DiskReport needs { Volume, std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let cap = std.num.max(limit, 1)
+    let space = volume_report(path)
+    let used = if space.total_bytes > space.free_bytes { space.total_bytes - space.free_bytes } else { 0 }
+    let threshold_bytes = gib_threshold_bytes(threshold_gb)
+    let below = space.free_bytes < threshold_bytes
+    let live = disk.bytes(scope)
+    let all_rows = largest_entries(disk, scope, 1_000_000, true, true, 1, 1)
+    let owned_all = annotate_entry_owners(all_rows, policy)
+    let by_owner = summarize_by_owner(owned_all.clone())
+    let top_rows = largest_entries(disk, scope, cap, true, false, 1, 1)
+    let owned_top = annotate_entry_owners(top_rows, policy)
+    let top_space_users = users_from_entries(owned_top)
+    let f = Filters { size: 0, age: 0, categories: 0, query: "", trees: false }
+    let cleanup = cleanup_candidates(mut disk, f, false)
+    let (proposed, skipped) = proposed_from_cleanup(cleanup, policy, cap)
+    let mount_point = volume_mount_point(path)
+    let mac = std.os.target_os() == 1
+    let snap_vol = if mount_point != "" { mount_point.clone() } else { path.clone() }
+    let snaps = tmutil_list_backend(tm, snap_vol)
+    let followup_built = build_snapshot_followup(snaps.clone(), policy.protected_snapshot_prefixes.clone(), 0, now, false)
+    let snapshot_followup: Option<SnapshotFollowup> = if followup_built.snapshots.is_empty() { .None } else { .Some(followup_built.clone()) }
+    let plist = if mac { diskutil_plist(if mount_point != "" { mount_point.clone() } else { path.clone() }) } else { "" }
+    let purgeable = if mac { purgeable_from_diskutil_plist(plist) } else { 0 }
+    let prev_gap = previous_df_du_record(state_dir, path)
+    let explain = explain_disk_usage_from_parts(
+        path,
+        mount_point,
+        space.total_bytes,
+        space.free_bytes,
+        live,
+        purgeable,
+        snaps,
+        prev_gap,
+        from_cache,
+        scanned_at,
+        mode_used.clone(),
+    )
+    persist_df_du_history(state_dir, explain.clone(), now)
+    let (after, disk2) = snapshot_from_disk(move disk, scan_ms)
+    disk = disk2
+    let prev = load_last_disk_report(state_dir)
+    let changes = changes_from_last_report(prev, path, after.clone(), policy)
+    save_last_disk_report(state_dir, LastDiskReport {
+        path: path.clone(),
+        scanned_at_unix: scanned_at,
+        total_bytes: after.total_bytes,
+        folders: after.folders.clone(),
+        by_owner: by_owner.clone(),
+    })
+    DiskReport {
+        path: path.clone(),
+        scanned_at_unix: scanned_at,
+        from_cache,
+        mode_used: mode_used.clone(),
+        free_bytes: space.free_bytes,
+        total_bytes: space.total_bytes,
+        used_bytes: used,
+        threshold_gb,
+        threshold_bytes,
+        below_threshold: below,
+        top_space_users,
+        by_owner,
+        changes_since_last_report: changes,
+        df_vs_du: DiskReportDfVsDu {
+            live_scanned_bytes: explain.live_scanned_bytes,
+            purgeable_bytes: explain.purgeable_bytes,
+            local_snapshots_count: explain.local_snapshots.count,
+            unaccounted_gap_bytes: explain.unaccounted_gap_bytes,
+            snapshot_growth_alert: explain.snapshot_growth_alert,
+            alert_reason: explain.alert_reason.clone(),
+            eligible_snapshots: followup_built.snapshots.clone(),
+        },
+        proposed_cleanups: proposed,
+        policy_skipped_count: skipped.len(),
+        policy_skipped_items: skipped,
+        snapshot_followup,
+    }
+}
+
+pub fn summarize_disk_report(r: DiskReport) -> str {
+    let thresh = if r.below_threshold { "BELOW THRESHOLD" } else { "ok" }
+    let alert = if r.df_vs_du.snapshot_growth_alert { "; snapshot growth alert" } else { "" }
+    let owners = ""
+    let n = std.num.min(r.by_owner.len(), 3)
+    for i in 0..n {
+        if owners != "" { owners.push(", ") }
+        owners.push("${r.by_owner[i].owner} ${size_text(r.by_owner[i].total_bytes)}")
+    }
+    let owner_text = if owners == "" { "none" } else { owners.clone() }
+    let change = if r.changes_since_last_report.has_previous {
+        "delta ${r.changes_since_last_report.total_delta_bytes} bytes since last report"
+    } else {
+        "no previous report"
+    }
+    let mut_reclaim: u64 = 0
+    for c in r.proposed_cleanups { mut_reclaim += c.bytes }
+    let summary = "Disk report for ${r.path}: free ${size_text(r.free_bytes)} of ${size_text(r.total_bytes)} (threshold ${r.threshold_gb} GiB, $thresh); $change; top owners: $owner_text; reclaimable ${size_text(mut_reclaim)}; ${r.policy_skipped_count} policy-skipped$alert"
+    if r.snapshot_followup is .Some(follow) {
+        summary.push("; snapshot follow-up: ${follow.snapshots.len()} local Time Machine snapshot(s)")
+        if !follow.snapshots.is_empty() {
+            summary.push(" (")
+            let first = true
+            for name in follow.snapshots {
+                if !first { summary.push(", ") }
+                summary.push(name)
+                first = false
+            }
+            summary.push(")")
+        }
+        summary.push(". Deleting them one at a time behind --allow-snapshot-delete frees held space. ${follow.hint}")
+    }
+    summary
+}

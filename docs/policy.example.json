@@ -1,0 +1,37 @@
+{
+  "protected_paths": [
+    "~/Library/Containers",
+    "~/Library/Group Containers",
+    "~/Library/Developer/CoreSimulator"
+  ],
+  "excluded_scan_paths": [
+    "~/Library/Containers",
+    "~/Library/Group Containers",
+    "~/Library/Developer/CoreSimulator"
+  ],
+  "protected_snapshot_prefixes": ["com.apple.os.update"],
+  "user_decisions": [
+    {
+      "id": "keep-downloads-mkv",
+      "path_prefix": "~/Downloads",
+      "file_ext": ".mkv",
+      "pattern": "*.mkv",
+      "action": "keep",
+      "reason": "User decision: keep MKV files in ~/Downloads"
+    }
+  ],
+  "other_bots": [
+    {
+      "name": "example-bot",
+      "path_prefix": "/Volumes/BotScratch/example-bot"
+    }
+  ],
+  "owner_rules": [
+    { "pattern_type": "child_of", "path": "/Volumes/BotScratch", "owner": "" },
+    { "pattern_type": "child_of", "path": "~/Documents/GitHub", "owner": "" },
+    { "pattern_type": "prefix", "path": "~/OrbStack", "owner": "OrbStack" },
+    { "pattern_type": "prefix", "path": "~/.orbstack", "owner": "OrbStack" },
+    { "pattern_type": "contains", "path": "Docker", "owner": "Docker" },
+    { "pattern_type": "contains", "path": ".docker", "owner": "Docker" }
+  ]
+}

@@ -166,6 +166,8 @@ pub struct Scan {
     priv win_last: std.sync.Atomic<u64>
     priv win_check: std.sync.Mutex<WinCheck>
     priv linux_roots: Vec<str> = []
+    /// Absolute prefixes the scanner must not open (MCP policy excluded_scan_paths).
+    priv excluded_scan_paths: Vec<str> = []
 }
 
 pub fn Scan.new() -> Scan {
@@ -189,6 +191,19 @@ pub fn Scan.cancel(s: Scan) { s.stop.store(true, .Release) }
 /// Also inspect manager directories configured in the caller's environment.
 pub fn Scan.linux_environment(mut s: Scan) needs { std.sys.Env, std.os.Libc } {
     if std.os.linux() { s.linux_roots = linux_extra_roots() }
+}
+
+pub fn Scan.set_excluded(mut s: Scan, move paths: Vec<str>) {
+    s.excluded_scan_paths = paths
+}
+
+fn Scan.path_excluded(s: Scan, path: str) -> bool {
+    for prefix in s.excluded_scan_paths {
+        let p = strip_slash(path)
+        let r = strip_slash(prefix)
+        if r != "" && (p == r || under_root(p, r)) { return true }
+    }
+    false
 }
 
 /// Lists one or more folder subtrees (existing node ids) and returns when finished.
@@ -330,6 +345,14 @@ priv fn Scan.send(s: Scan, mut out: Batch) {
 /// Lists one folder into `out` and puts its subfolders on `mine`.
 fn Scan.list(s: Scan, job: Work, mut buf: std.bytes.Bytes, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, Folder } {
     let me = Listed { id: job.id, cleanup: job.cleanup, identity: job.identity, loose: 0, files: 0, newest: 0, marks: 0, kids_at: out.kids.len().to_u32(), links_at: out.links.len().to_u32() }
+    let folder = std.text.from_utf8_lossy(job.path.view_of())
+    if s.path_excluded(folder) {
+        me.skipped = true
+        me.kids_end = out.kids.len().to_u32()
+        me.links_end = out.links.len().to_u32()
+        out.listed.push(me)
+        return
+    }
     if std.os.target_os() == 2 {
         s.list_windows(job, mut buf, mut me, mut mine, mut out)
     } else {
@@ -432,12 +455,16 @@ priv fn Scan.add_entry(s: Scan, job: Work, dir: std.os.DirFd, e: Entry, name: [u
         if e.dir { return }
     }
     if e.dir {
-        let id = s.next_id.fetch_add(1, .Relaxed)
-        out.add_kid(id, name, true, 0, 0)
         let path = std.bytes.Bytes.with_capacity(job.path.len() + name.len + 1)
         path.push_bytes(job.path.view_of())
         if path.byte(path.len() - 1) != '/' { path.push_byte('/') }
         path.push_bytes(name)
+        if s.path_excluded(std.text.from_utf8_lossy(path.view_of())) {
+            me.skipped = true
+            return
+        }
+        let id = s.next_id.fetch_add(1, .Relaxed)
+        out.add_kid(id, name, true, 0, 0)
         let identity = EntryId { device: e.device, ino: e.ino, seconds: e.modified, nanos: e.nanos }
         let cleanup = if job.cleanup != CLEANUP_NORMAL { CLEANUP_NESTED }
             else if std.os.linux() { linux_cleanup(path.view_of(), s.linux_roots) } else { CLEANUP_NORMAL }

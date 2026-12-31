@@ -68,6 +68,11 @@ pub fn acquire_scan(
         .Err(problem) => return (.Err(problem), cache),
     }
     let scan_key = real_root(resolved)
+    let loaded = load_active_policy(launch)
+    let excluded = expanded_excluded_paths(loaded.policy)
+    if path_is_excluded(resolved, excluded) {
+        return (.Err("path is excluded by policy"), cache)
+    }
     if !opts.refresh {
         if find_cached_index(cache, resolved.clone()) is .Some(idx) {
             let scanned_at = cache.entries[idx].scanned_at
@@ -144,6 +149,7 @@ pub fn acquire_scan(
         max_age_days: launch.incremental_max_age_days,
         verify: opts.verify,
         backend: backend.clone(),
+        excluded_scan_paths: excluded.clone(),
     }
     let (disk, scan_ms, diagnostics) = finish_scan_configured(resolved.clone(), now, cfg, prior)
     let (last_id, uuid, persistent, snap_fse_detail) = snapshot_fsevents_fields(

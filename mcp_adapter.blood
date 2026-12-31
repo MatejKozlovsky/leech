@@ -23,11 +23,12 @@ pub struct McpState {
     pub launch: McpLaunch
     pub cache: ScanCache
     pub plans: PlanStore
+    pub move_plans: MovePlanStore
     pub tm: TmutilBackend
 }
 
 pub fn McpState.new(move launch: McpLaunch) -> McpState {
-    McpState { launch, cache: ScanCache {}, plans: PlanStore { plans: [] }, tm: .Real }
+    McpState { launch, cache: ScanCache {}, plans: PlanStore { plans: [] }, move_plans: MovePlanStore { plans: [] }, tm: .Real }
 }
 
 pub fn run_mcp(args: [str]) -> u8 needs { std.sys.Stdio, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
@@ -148,6 +149,41 @@ pub fn dispatch_tool(mut state: McpState, call: mcp.Tool.Call) -> mcp.Tool.Resul
             .Err(bad) => mcp.Tool.Result.error(bad.format())
         }
     }
+    if name == "get_policy" {
+        return run_get_policy(launch)
+    }
+    if name == "explain_disk_usage" {
+        return match try call.decode<ExplainDiskArgs>() {
+            .Ok(args) => run_explain_disk_usage(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "audit_git_worktrees" {
+        let args = AuditGitArgs { roots: .None, path: .None }
+        match try call.decode<AuditGitArgs>() {
+            .Ok(v) => { args = v }
+            .Err(_) => {}
+        }
+        return run_audit_git_worktrees(launch, args, now)
+    }
+    if name == "disk_report" {
+        return match try call.decode<DiskReportArgs>() {
+            .Ok(args) => run_disk_report(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "plan_move_archive" {
+        return match try call.decode<PlanMoveArchiveArgs>() {
+            .Ok(args) => run_plan_move_archive(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "apply_move_archive" {
+        return match try call.decode<ApplyMoveArchiveArgs>() {
+            .Ok(args) => run_apply_move_archive(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
     if name == "list_local_snapshots" {
         return match try call.decode<ListLocalSnapshotsArgs>() {
             .Ok(args) => run_list_local_snapshots(state.tm, args)
@@ -246,10 +282,52 @@ priv struct ListLocalSnapshotsArgs { volume: Option<str> = .None }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
+priv struct ExplainDiskArgs {
+    path: str
+    mode: Option<str> = .None
+    refresh: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct DeleteSnapshotArgs {
     date: str
     plan_id: str
     confirm: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AuditGitArgs {
+    roots: Option<Vec<str>> = .None
+    path: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DiskReportArgs {
+    path: str
+    threshold_gb: Option<u64> = .None
+    limit: Option<u64> = .None
+    mode: Option<str> = .None
+    refresh: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PlanMoveArchiveArgs {
+    source_path: str
+    target_dir: str
+    compress: Option<str> = .None
+    remove_source: Option<bool> = .None
+    verify_sha256: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ApplyMoveArchiveArgs {
+    plan_token: str
+    confirm: bool
 }
 
 @derive(std.Json)
@@ -351,10 +429,13 @@ fn run_largest(mut state: McpState, args: LargestToolArgs, now: u32) -> mcp.Tool
             }
             let depth = args.depth ?? 1
             let rows = largest_entries(entry.disk, scope, limit, folders, files, min_bytes, depth)
+            let policy = load_active_policy(launch).policy
+            let owned = annotate_entry_owners(rows, policy)
+            let by_owner = summarize_by_owner(owned.clone())
             state.cache = checkin_scan(move state.cache, cache_key, resolved_path.clone(), move entry, launch, now)
             tool_json_summary(
-                LargestOut { rows: rows.clone(), scanned_at_unix: scanned_at, from_cache },
-                summarize_entry_rows(rows, resolved_path, from_cache),
+                LargestOut { rows: owned.clone(), by_owner, scanned_at_unix: scanned_at, from_cache },
+                summarize_entry_rows(owned, resolved_path, from_cache),
             )
         }
         .Err(problem) => mcp.Tool.Result.error(problem)
@@ -362,7 +443,7 @@ fn run_largest(mut state: McpState, args: LargestToolArgs, now: u32) -> mcp.Tool
 }
 
 @derive(std.Json)
-priv struct LargestOut { rows: Vec<EntryRow>, scanned_at_unix: u32, from_cache: bool }
+priv struct LargestOut { rows: Vec<EntryRow>, by_owner: Vec<OwnerTotal>, scanned_at_unix: u32, from_cache: bool }
 
 fn run_cleanup(mut state: McpState, args: CleanupToolArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.mem.Arena, FseventsNative } {
     let launch = state.launch
@@ -389,10 +470,12 @@ fn run_cleanup(mut state: McpState, args: CleanupToolArgs, now: u32) -> mcp.Tool
             let categories = if args.categories is .Some(list) { kind_mask(list) } else { 0 }
             let q = args.query ?? ""
             let f = Filters { size, age, categories, query: q.clone(), trees: args.include_worktrees ?? false }
-            let rows = cleanup_candidates(mut entry.disk, f, args.include_worktrees ?? false)
+            let raw_rows = cleanup_candidates(mut entry.disk, f, args.include_worktrees ?? false)
+            let policy = load_active_policy(launch).policy
+            let (rows, skipped) = filter_cleanup_by_policy(raw_rows, policy)
             state.cache = checkin_scan(move state.cache, cache_key, resolved_path.clone(), move entry, launch, now)
             tool_json_summary(
-                CleanupOut { rows: rows.clone(), scanned_at_unix: scanned_at, from_cache },
+                CleanupOut { rows: rows.clone(), policy_skipped: skipped, scanned_at_unix: scanned_at, from_cache },
                 summarize_cleanup_rows(rows, resolved_path, from_cache),
             )
         }
@@ -401,7 +484,7 @@ fn run_cleanup(mut state: McpState, args: CleanupToolArgs, now: u32) -> mcp.Tool
 }
 
 @derive(std.Json)
-priv struct CleanupOut { rows: Vec<CleanupRow>, scanned_at_unix: u32, from_cache: bool }
+priv struct CleanupOut { rows: Vec<CleanupRow>, policy_skipped: Vec<PolicySkip>, scanned_at_unix: u32, from_cache: bool }
 
 fn run_volume(roots: ReadRoots, path: str) -> mcp.Tool.Result needs { std.os.Libc, Volume, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
     let p = match roots.resolve(path) {
@@ -460,11 +543,14 @@ fn run_changes_since(mut state: McpState, args: ChangesSinceArgs, now: u32) -> m
                 weight_bytes: entry.weight_bytes,
             }
             state.cache = checkin_scan(move state.cache, cache_key, resolved_path, move entry2, launch, now)
+            let policy = load_active_policy(launch).policy
+            let mut_report = diff_snapshots(baseline.clone(), after.clone(), args.limit ?? 20, args.min_delta_bytes ?? 1_048_576)
             let report = ChangesReport {
                 from_cache,
                 scanned_at_unix: scanned_at,
                 baseline_file: baseline.root.clone(),
-                ..diff_snapshots(baseline, after, args.limit ?? 20, args.min_delta_bytes ?? 1_048_576)
+                owner_deltas: owner_deltas_from_snapshots(baseline, after, policy),
+                ..mut_report
             }
             tool_json_summary(report.clone(), summarize_changes(report))
         }
@@ -513,7 +599,8 @@ fn run_reclaim(mut state: McpState, args: ReclaimArgs, now: u32) -> mcp.Tool.Res
                 resolved_path: resolved_path.clone(),
                 diagnostics: diag,
             }
-            let est = reclaim_estimate(mut entry.disk, acq_info, state.tm, args.limit ?? 50)
+            let policy = load_active_policy(launch).policy
+            let est = reclaim_estimate_with_policy(mut entry.disk, acq_info, state.tm, args.limit ?? 50, policy)
             state.cache = checkin_scan(move state.cache, cache_key, resolved_path, move entry, launch, now)
             tool_json_summary(est.clone(), summarize_reclaim_rows(est.rows.clone(), est.path))
         }
@@ -568,6 +655,157 @@ fn run_apply_cleanup(mut state: McpState, args: ApplyCleanupArgs, now: u32) -> m
 
 @derive(std.Json)
 priv struct ListLocalSnapshotsOut { snapshots: Vec<LocalSnapshot> }
+
+fn run_get_policy(launch: McpLaunch) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Env } {
+    let loaded = load_active_policy(launch)
+    let summary = if loaded.found_custom_file {
+        "Loaded custom policy from ${loaded.path}"
+    } else {
+        "Using built-in safe default policy"
+    }
+    tool_json_summary(loaded, summary)
+}
+
+fn run_explain_disk_usage(mut state: McpState, args: ExplainDiskArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
+    let launch = state.launch
+    let opts = scan_opts(launch, args.refresh ?? false, args.mode, false)
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, opts, now)
+    state.cache = cache
+    match res {
+        .Ok(acq) => {
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let scope = acq.scope
+            let mode_used = acq.diagnostics.mode_used.clone()
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
+            let entry = match taken {
+                .Ok(v) => v
+                .Err(problem) => {
+                    state.cache = cache2
+                    return mcp.Tool.Result.error(problem)
+                }
+            }
+            state.cache = cache2
+            let live = entry.disk.bytes(scope)
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path.clone(), move entry, launch, now)
+            let space = space_of(real_root(resolved_path.clone()))
+            let mount_point = volume_mount_point(resolved_path.clone())
+            let mac = std.os.target_os() == 1
+            let snaps = if mac { tmutil_list_backend(state.tm, if mount_point != "" { mount_point.clone() } else { resolved_path.clone() }) } else { [] }
+            let plist = if mac { diskutil_plist(if mount_point != "" { mount_point.clone() } else { resolved_path.clone() }) } else { "" }
+            let purgeable = if mac { purgeable_from_diskutil_plist(plist) } else { 0 }
+            let prev = previous_df_du_record(launch.state_dir, resolved_path.clone())
+            let report = explain_disk_usage_from_parts(
+                resolved_path,
+                mount_point,
+                space.total,
+                space.free,
+                live,
+                purgeable,
+                snaps,
+                prev,
+                from_cache,
+                scanned_at,
+                mode_used,
+            )
+            persist_df_du_history(launch.state_dir, report.clone(), now)
+            tool_json_summary(report.clone(), summarize_explain_disk_usage(report))
+        }
+        .Err(problem) => mcp.Tool.Result.error(problem)
+    }
+}
+
+fn run_disk_report(mut state: McpState, args: DiskReportArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
+    let launch = state.launch
+    let opts = scan_opts(launch, args.refresh ?? false, args.mode, false)
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, opts, now)
+    state.cache = cache
+    match res {
+        .Ok(acq) => {
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let scan_ms = acq.scan_ms
+            let scope = acq.scope
+            let mode_used = acq.diagnostics.mode_used.clone()
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
+            let entry = match taken {
+                .Ok(v) => v
+                .Err(problem) => {
+                    state.cache = cache2
+                    return mcp.Tool.Result.error(problem)
+                }
+            }
+            state.cache = cache2
+            let policy = load_active_policy(launch).policy
+            let report = assemble_disk_report(
+                mut entry.disk,
+                resolved_path.clone(),
+                scope,
+                scanned_at,
+                from_cache,
+                mode_used,
+                scan_ms,
+                args.threshold_gb ?? DISK_REPORT_DEFAULT_THRESHOLD_GB,
+                args.limit ?? DISK_REPORT_DEFAULT_LIMIT,
+                policy,
+                state.tm,
+                launch.state_dir,
+                now,
+            )
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path, move entry, launch, now)
+            tool_json_summary(report.clone(), summarize_disk_report(report))
+        }
+        .Err(problem) => mcp.Tool.Result.error(problem)
+    }
+}
+
+fn run_audit_git_worktrees(launch: McpLaunch, args: AuditGitArgs, now: u32) -> mcp.Tool.Result needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.os.Libc, std.tasks.Tasks, Folder, std.sys.Clock } {
+    match audit_git_worktrees(launch, args.roots, args.path, now) {
+        .Ok(report) => tool_json_summary(report.clone(), summarize_audit_git_worktrees(report)),
+        .Err(problem) => mcp.Tool.Result.error(problem),
+    }
+}
+
+fn run_plan_move_archive(mut state: McpState, args: PlanMoveArchiveArgs, now: u32) -> mcp.Tool.Result needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, Volume } {
+    let backup = move_plan_store_copy(state.move_plans)
+    match plan_move_archive(
+        state.launch,
+        move state.move_plans,
+        args.source_path,
+        args.target_dir,
+        args.compress ?? "none",
+        args.remove_source ?? false,
+        args.verify_sha256 ?? true,
+        now,
+    ) {
+        .Ok((plan, store)) => {
+            state.move_plans = store
+            tool_json_summary(plan.clone(), summarize_plan_move_archive(plan))
+        }
+        .Err(problem) => {
+            state.move_plans = backup
+            mcp.Tool.Result.error(problem)
+        }
+    }
+}
+
+fn run_apply_move_archive(mut state: McpState, args: ApplyMoveArchiveArgs, now: u32) -> mcp.Tool.Result needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, Volume } {
+    let backup = move_plan_store_copy(state.move_plans)
+    match apply_move_archive(state.launch, move state.move_plans, args.plan_token, args.confirm, now) {
+        .Ok((out, store)) => {
+            state.move_plans = store
+            tool_json_summary(out.clone(), summarize_apply_move_archive(out))
+        }
+        .Err(problem) => {
+            state.move_plans = backup
+            mcp.Tool.Result.error(problem)
+        }
+    }
+}
 
 fn run_list_local_snapshots(tm: TmutilBackend, args: ListLocalSnapshotsArgs) -> mcp.Tool.Result needs { std.sys.Process } {
     let vol = args.volume ?? ""
@@ -627,7 +865,7 @@ pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
     let cleanup_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"min_size_tier\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4},\"min_age_tier\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4},\"categories\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"query\":{\"type\":\"string\"},\"include_worktrees\":{\"type\":\"boolean\"},\"refresh\":{\"type\":\"boolean\"}$mode_enum},\"required\":[\"path\"]}")?
     let empty = mcp.Schema.empty_object()
     let tools: Vec<mcp.Tool> = [
-        tool_read("agent_folders", "Granted read/write roots and maintenance flags.", empty, "Agent folders"),
+        tool_read("agent_folders", "Granted read/write roots and maintenance flags.", empty.clone(), "Agent folders"),
         tool_read("scan_path", "Scan a folder with optional cache refresh.", scan_schema, "Scan path"),
         tool_read("largest_entries", "Largest folders/files under a path.", largest_schema, "Largest entries"),
         tool_read("cleanup_candidates", "Rebuildable caches and similar paths.", cleanup_schema, "Cleanup candidates"),
@@ -652,6 +890,30 @@ pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
             mcp.Schema.parse(r#"{"type":"object","properties":{"volume":{"type":"string"}}}"#)?,
             "List local snapshots",
         ),
+        tool_read(
+            "get_policy",
+            "Return the active cleanup policy and whether a custom policy file was found.",
+            empty.clone(),
+            "Get policy",
+        ),
+        tool_read(
+            "explain_disk_usage",
+            "Explain df vs du: live scan, purgeable space, and local snapshots.",
+            mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"refresh\":{\"type\":\"boolean\"}$mode_enum},\"required\":[\"path\"]}")?,
+            "Explain disk usage",
+        ),
+        tool_read(
+            "audit_git_worktrees",
+            "Read-only audit of git repositories and worktrees under granted roots.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"roots":{"type":"array","items":{"type":"string"}},"path":{"type":"string"}}}"#)?,
+            "Audit git worktrees",
+        ),
+        tool_read(
+            "disk_report",
+            "Morning-check disk report: free space vs GiB threshold, top owners, changes since last report, df vs du, and policy-filtered cleanup proposals.",
+            mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"threshold_gb\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"refresh\":{\"type\":\"boolean\"}$mode_enum},\"required\":[\"path\"]}")?,
+            "Disk report",
+        ),
     ]
     if launch.allow_delete {
         tools.push(tool_read(
@@ -667,6 +929,22 @@ pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
                 r#"{"type":"object","properties":{"plan_id":{"type":"string"},"confirm":{"type":"string"},"method":{"type":"string"}},"required":["plan_id","confirm"]}"#,
             )?,
             "Apply cleanup",
+        ))
+        tools.push(tool_read(
+            "plan_move_archive",
+            "Plan a verified copy or zstd archive; mint a short-lived plan_token.",
+            mcp.Schema.parse(
+                r#"{"type":"object","properties":{"source_path":{"type":"string"},"target_dir":{"type":"string"},"compress":{"type":"string","enum":["none","zstd"]},"remove_source":{"type":"boolean"},"verify_sha256":{"type":"boolean"}},"required":["source_path","target_dir"]}"#,
+            )?,
+            "Plan move or archive",
+        ))
+        tools.push(tool_destructive(
+            "apply_move_archive",
+            "Apply a move/archive plan after confirm=true. Secrets are never copied; source removal keeps skipped secret files.",
+            mcp.Schema.parse(
+                r#"{"type":"object","properties":{"plan_token":{"type":"string"},"confirm":{"type":"boolean"}},"required":["plan_token","confirm"]}"#,
+            )?,
+            "Apply move or archive",
         ))
         if launch.allow_snapshot_delete {
             tools.push(tool_destructive(

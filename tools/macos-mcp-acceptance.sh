@@ -509,6 +509,394 @@ p_g.kill()
 p_g.wait(timeout=5)
 PY
 
+log "checks 13–18: PR3 disk-ops MCP tools"
+python3 - "$BIN" "$BASE" <<'PY'
+import json, os, subprocess, sys, time, pathlib, shutil, hashlib
+
+BIN, BASE = sys.argv[1:3]
+IS_DARWIN = sys.platform == "darwin"
+
+def fail(msg):
+    print(f"[accept] FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+def git_bin():
+    return "/usr/bin/git" if IS_DARWIN else "git"
+
+def run_git(args, cwd=None):
+    cmd = [git_bin(), *args]
+    subprocess.check_call(cmd, cwd=cwd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def server(read_roots, extra, state, write_roots=None):
+    args = [BIN, "mcp", "--headless", "--state-dir", state]
+    for r in read_roots:
+        args.extend(["--automation-read-root", r])
+    for w in (write_roots or []):
+        args.extend(["--automation-write-root", w])
+    args.extend(extra)
+    p = subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    p.stdin.write(json.dumps({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "accept", "version": "0"}},
+    }) + "\n")
+    p.stdin.flush()
+    p.stdout.readline()
+    p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+    p.stdin.flush()
+    return p
+
+nid = [100]
+
+def rpc(p, name, args):
+    nid[0] += 1
+    req = {"jsonrpc": "2.0", "id": nid[0], "method": "tools/call", "params": {"name": name, "arguments": args}}
+    p.stdin.write(json.dumps(req) + "\n")
+    p.stdin.flush()
+    line = p.stdout.readline()
+    if not line:
+        fail(f"no response for {name}")
+    msg = json.loads(line)
+    if msg.get("error"):
+        fail(f"{name} rpc error: {msg['error']}")
+    r = msg.get("result") or {}
+    text = " ".join(c.get("text", "") for c in r.get("content", []))
+    return r.get("isError"), text, r.get("structuredContent") or {}
+
+def stop(p):
+    p.kill()
+    p.wait(timeout=5)
+
+# --- check 13: policy enforcement ---
+P13 = f"{BASE}/pr3-policy"
+shutil.rmtree(P13, ignore_errors=True)
+os.makedirs(f"{P13}/keep-bot/node_modules/pkg", exist_ok=True)
+os.makedirs(f"{P13}/mine/node_modules/pkg", exist_ok=True)
+os.makedirs(f"{P13}/Downloads", exist_ok=True)
+os.makedirs(f"{P13}/state", exist_ok=True)
+open(f"{P13}/keep-bot/package.json", "w").write("{}")
+open(f"{P13}/mine/package.json", "w").write("{}")
+with open(f"{P13}/keep-bot/node_modules/pkg/x.bin", "wb") as f:
+    f.write(b"\0" * 200_000)
+with open(f"{P13}/mine/node_modules/pkg/y.bin", "wb") as f:
+    f.write(b"\0" * 200_000)
+open(f"{P13}/Downloads/clip.mkv", "wb").write(b"mkv")
+policy = {
+    "protected_paths": [f"{P13}/keep-bot"],
+    "user_decisions": [{
+        "id": "keep-mkv",
+        "path_prefix": f"{P13}/Downloads",
+        "file_ext": ".mkv",
+        "action": "keep",
+        "reason": "User decision: keep MKV files",
+    }],
+}
+with open(f"{P13}/state/policy.json", "w") as f:
+    json.dump(policy, f)
+
+p13 = server([P13], ["--allow-delete", "--automation-write-root", P13], f"{P13}/state", [P13])
+err, text, st = rpc(p13, "get_policy", {})
+if err:
+    fail(f"13 get_policy: {text}")
+if not st.get("found_custom_file"):
+    fail(f"13 get_policy missing custom file: {st!r}")
+pol = st.get("policy") or {}
+prot = " ".join(pol.get("protected_paths") or [])
+if "keep-bot" not in prot:
+    fail(f"13 get_policy protected_paths: {pol!r}")
+decs = pol.get("user_decisions") or []
+if not any((d.get("file_ext") or "").endswith("mkv") or "mkv" in (d.get("reason") or "").lower() for d in decs):
+    fail(f"13 get_policy MKV decision: {decs!r}")
+
+err, text, st = rpc(p13, "cleanup_candidates", {"path": P13})
+if err:
+    fail(f"13 cleanup_candidates: {text}")
+rows = st.get("rows") or []
+skipped = st.get("policy_skipped") or []
+bot_flagged = any("keep-bot" in (s.get("path") or "") for s in skipped)
+for row in rows:
+    if "keep-bot" in (row.get("path") or ""):
+        if row.get("matched") is False or row.get("inspect_only") is True:
+            bot_flagged = True
+if not bot_flagged:
+    fail(f"13 cleanup_candidates did not flag keep-bot: rows={rows!r} skipped={skipped!r}")
+
+err, text, st = rpc(p13, "reclaim_estimate", {"path": P13, "limit": 50})
+if err:
+    fail(f"13 reclaim_estimate: {text}")
+rrows = st.get("rows") or []
+rskip = st.get("policy_skipped") or []
+bot_reclaim = any("keep-bot" in (s.get("path") or "") for s in rskip)
+for row in rrows:
+    if "keep-bot" in (row.get("path") or "") and row.get("inspect_only") is True:
+        bot_reclaim = True
+if not bot_reclaim:
+    fail(f"13 reclaim_estimate did not flag keep-bot: {st!r}")
+
+err, text, _ = rpc(p13, "plan_cleanup", {"method": "trash", "items": [f"{P13}/keep-bot/node_modules"]})
+if not err:
+    fail(f"13 plan_cleanup should refuse protected folder: {text!r}")
+err, text, _ = rpc(p13, "plan_cleanup", {"method": "trash", "items": [f"{P13}/Downloads/clip.mkv"]})
+if not err:
+    fail(f"13 plan_cleanup should refuse keep-MKV: {text!r}")
+print("[accept] PASS: check 13 policy enforcement")
+stop(p13)
+
+# --- check 14: owner attribution ---
+P14 = f"{BASE}/pr3-owners"
+shutil.rmtree(P14, ignore_errors=True)
+os.makedirs(f"{P14}/alpha", exist_ok=True)
+os.makedirs(f"{P14}/beta", exist_ok=True)
+os.makedirs(f"{P14}/state", exist_ok=True)
+with open(f"{P14}/alpha/big.bin", "wb") as f:
+    f.write(b"\0" * 8000)
+with open(f"{P14}/beta/small.bin", "wb") as f:
+    f.write(b"\0" * 2000)
+p14 = server([P14], [], f"{P14}/state")
+err, text, st = rpc(p14, "largest_entries", {"path": P14, "limit": 10, "kind": "folders", "min_bytes": 1})
+if err:
+    fail(f"14 largest_entries: {text}")
+lrows = st.get("rows") or []
+if not lrows or not all(r.get("owner") for r in lrows):
+    fail(f"14 largest_entries missing owner: {lrows!r}")
+if not (st.get("by_owner") or []):
+    fail(f"14 largest_entries missing by_owner: {st!r}")
+err, text, _ = rpc(p14, "scan_path", {"path": P14, "mode": "full"})
+if err:
+    fail(f"14 scan_path: {text}")
+time.sleep(1.1)
+with open(f"{P14}/alpha/added.bin", "wb") as f:
+    f.write(b"\0" * 5000)
+err, text, st = rpc(p14, "changes_since", {"path": P14, "since": "last", "refresh": True, "min_delta_bytes": 1})
+if err:
+    fail(f"14 changes_since: {text}")
+deltas = st.get("owner_deltas") or []
+if not deltas:
+    fail(f"14 changes_since missing owner_deltas: {st!r}")
+if not any("delta_bytes" in d and "owner" in d for d in deltas):
+    fail(f"14 owner_deltas shape: {deltas!r}")
+print("[accept] PASS: check 14 owner attribution")
+stop(p14)
+
+# --- check 15: explain_disk_usage ---
+P15 = f"{BASE}/pr3-explain"
+shutil.rmtree(P15, ignore_errors=True)
+os.makedirs(f"{P15}/data", exist_ok=True)
+os.makedirs(f"{P15}/state", exist_ok=True)
+with open(f"{P15}/data/blob.bin", "wb") as f:
+    f.write(b"\0" * 4096)
+p15 = server([P15], [], f"{P15}/state")
+err, text, st = rpc(p15, "explain_disk_usage", {"path": P15, "mode": "full"})
+if err:
+    fail(f"15 explain_disk_usage: {text}")
+for key in ("df_used_bytes", "live_scanned_bytes", "unaccounted_gap_bytes"):
+    if key not in st or not isinstance(st.get(key), int):
+        fail(f"15 missing {key}: {st!r}")
+snaps = st.get("local_snapshots") or {}
+if "count" not in snaps:
+    fail(f"15 local_snapshots_count missing: {st!r}")
+if IS_DARWIN:
+    if "purgeable_bytes" not in st:
+        fail(f"15 purgeable_bytes missing on Darwin: {st!r}")
+print("[accept] PASS: check 15 explain_disk_usage")
+stop(p15)
+
+# --- check 16: audit_git_worktrees + bundle backup ---
+P16 = f"{BASE}/pr3-git"
+shutil.rmtree(P16, ignore_errors=True)
+os.makedirs(P16, exist_ok=True)
+main = f"{P16}/main"
+side = f"{P16}/side"
+run_git(["init", "-q", "-b", "main", main])
+open(f"{main}/.gitignore", "w").write("node_modules\n")
+run_git(["-C", main, "add", ".gitignore"])
+run_git(["-C", main, "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "base"])
+run_git(["-C", main, "worktree", "add", "-qb", "side", side])
+os.makedirs(f"{P16}/shared-modules", exist_ok=True)
+open(f"{P16}/shared-modules/pkg.js", "w").write("ok")
+os.symlink(f"{P16}/shared-modules", f"{side}/node_modules")
+open(f"{side}/dirty.txt", "w").write("dirty")
+os.makedirs(f"{P16}/state", exist_ok=True)
+p16 = server([P16], ["--allow-delete", "--automation-write-root", P16], f"{P16}/state", [P16])
+err, text, st = rpc(p16, "audit_git_worktrees", {"path": P16})
+if err:
+    fail(f"16 audit_git_worktrees: {text}")
+wts = st.get("worktrees") or []
+side_row = next((w for w in wts if w.get("path", "").rstrip("/").endswith("/side") or w.get("path") == side), None)
+if not side_row:
+    fail(f"16 missing side worktree: {wts!r}")
+if side_row.get("is_worktree") is not True:
+    fail(f"16 is_worktree: {side_row!r}")
+if side_row.get("is_dirty") is not True:
+    fail(f"16 is_dirty: {side_row!r}")
+deps = side_row.get("symlink_dependencies") or []
+if not any((d.get("kind") == "node_modules") or str(d.get("link_path") or "").endswith("node_modules") for d in deps):
+    fail(f"16 symlink_dependencies: {side_row!r}")
+if not isinstance(side_row.get("size_bytes"), int) or side_row.get("size_bytes") <= 0:
+    fail(f"16 size_bytes: {side_row!r}")
+if not side_row.get("owner"):
+    fail(f"16 owner: {side_row!r}")
+os.remove(f"{side}/dirty.txt")
+err, text, plan = rpc(p16, "plan_cleanup", {"method": "trash", "items": [side]})
+if err:
+    fail(f"16 plan_cleanup worktree: {text}")
+items = plan.get("items") or []
+if not items or not items[0].get("requires_git_bundle"):
+    fail(f"16 plan missing git bundle: {plan!r}")
+bundle_planned = items[0].get("backup_bundle_path") or ""
+if "git-bundles" not in bundle_planned:
+    fail(f"16 backup_bundle_path: {plan!r}")
+phrase = plan.get("confirm_phrase")
+plan_id = plan.get("plan_id")
+err, text, applied = rpc(p16, "apply_cleanup", {"plan_id": plan_id, "confirm": phrase})
+if err:
+    fail(f"16 apply_cleanup: {text}")
+bundles = applied.get("backup_bundle_paths") or []
+if not bundles or not os.path.exists(bundles[0]):
+    fail(f"16 bundle missing after apply: {applied!r}")
+if os.path.exists(side):
+    fail("16 worktree still present after apply")
+print("[accept] PASS: check 16 audit_git_worktrees + bundle backup")
+stop(p16)
+
+# --- check 17: plan_move_archive + apply_move_archive ---
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        h.update(f.read())
+    return h.hexdigest()
+
+def move_case(tag, compress, remove_source):
+    root = f"{BASE}/pr3-move-{tag}"
+    shutil.rmtree(root, ignore_errors=True)
+    src = f"{root}/source"
+    dst = f"{root}/target"
+    os.makedirs(src, exist_ok=True)
+    os.makedirs(dst, exist_ok=True)
+    os.makedirs(f"{root}/state", exist_ok=True)
+    open(f"{src}/hello.txt", "w").write("hello-move")
+    open(f"{src}/.env", "w").write("dummy-env")
+    open(f"{src}/secret.key", "w").write("dummy-key")
+    proc = server([root], ["--allow-delete", "--automation-write-root", root], f"{root}/state", [root])
+    err, text, plan = rpc(proc, "plan_move_archive", {
+        "source_path": src,
+        "target_dir": dst,
+        "compress": compress,
+        "remove_source": remove_source,
+        "verify_sha256": True,
+    })
+    if err:
+        fail(f"17 plan_move_archive {tag}: {text}")
+    skipped = plan.get("skipped_secrets") or []
+    skipped_join = " ".join(skipped)
+    if ".env" not in skipped_join or "secret.key" not in skipped_join:
+        fail(f"17 skipped_secrets {tag}: {skipped!r}")
+    token = plan.get("plan_token")
+    err, text, out = rpc(proc, "apply_move_archive", {"plan_token": token, "confirm": True})
+    if err:
+        fail(f"17 apply_move_archive {tag}: {text}")
+    if out.get("verified") is not True:
+        fail(f"17 verify {tag}: {out!r}")
+    dest_path = out.get("destination_path") or plan.get("destination_path")
+    if compress == "none":
+        copied = f"{dest_path}/hello.txt" if os.path.isdir(dest_path) else dest_path
+        if not os.path.exists(f"{dst}/source/hello.txt") and not os.path.exists(copied):
+            fail(f"17 copied file missing {tag}: dest={dest_path}")
+        hello = f"{dst}/source/hello.txt" if os.path.exists(f"{dst}/source/hello.txt") else copied
+        if sha256_file(f"{src}/hello.txt" if os.path.exists(f"{src}/hello.txt") else hello) != sha256_file(hello):
+            fail(f"17 sha256 mismatch {tag}")
+        if os.path.exists(f"{dst}/source/.env") or os.path.exists(f"{dst}/source/secret.key"):
+            fail(f"17 secrets copied {tag}")
+    else:
+        if not dest_path or not os.path.exists(dest_path):
+            fail(f"17 zstd archive missing {tag}: {out!r}")
+        if out.get("archive_sha256") in (None, ""):
+            fail(f"17 zstd archive_sha256 {tag}: {out!r}")
+    if remove_source:
+        if os.path.exists(f"{src}/hello.txt"):
+            fail(f"17 source hello still present {tag}")
+        if not os.path.exists(f"{src}/.env") or not os.path.exists(f"{src}/secret.key"):
+            fail(f"17 secrets should be retained on source {tag}")
+        if out.get("source_retained_due_to_secrets") is not True:
+            fail(f"17 source_retained_due_to_secrets {tag}: {out!r}")
+    else:
+        if not os.path.exists(f"{src}/hello.txt"):
+            fail(f"17 source removed too early {tag}")
+    stop(proc)
+
+move_case("plain", "none", False)
+move_case("plain-rm", "none", True)
+zstd_ok = any(os.path.exists(p) for p in ("/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd")) or shutil.which("zstd")
+if zstd_ok:
+    move_case("zstd", "zstd", False)
+else:
+    print("[accept] SKIP: check 17 zstd (zstd not installed)")
+print("[accept] PASS: check 17 plan_move_archive + apply_move_archive")
+
+# --- check 18: disk_report ---
+P18 = f"{BASE}/pr3-report"
+shutil.rmtree(P18, ignore_errors=True)
+os.makedirs(f"{P18}/alpha", exist_ok=True)
+os.makedirs(f"{P18}/keep-bot/node_modules/pkg", exist_ok=True)
+os.makedirs(f"{P18}/mine/node_modules/pkg", exist_ok=True)
+os.makedirs(f"{P18}/state", exist_ok=True)
+with open(f"{P18}/alpha/big.bin", "wb") as f:
+    f.write(b"\0" * 8000)
+open(f"{P18}/keep-bot/package.json", "w").write("{}")
+open(f"{P18}/mine/package.json", "w").write("{}")
+with open(f"{P18}/keep-bot/node_modules/pkg/x.bin", "wb") as f:
+    f.write(b"\0" * 200_000)
+with open(f"{P18}/mine/node_modules/pkg/y.bin", "wb") as f:
+    f.write(b"\0" * 200_000)
+with open(f"{P18}/state/policy.json", "w") as f:
+    json.dump({"protected_paths": [f"{P18}/keep-bot"], "other_bots": [{"name": "keep-bot", "path_prefix": f"{P18}/keep-bot"}]}, f)
+p18 = server([P18], [], f"{P18}/state")
+err, text, st = rpc(p18, "disk_report", {"path": P18, "mode": "full"})
+if err:
+    fail(f"18 disk_report: {text}")
+if st.get("threshold_gb") != 50:
+    fail(f"18 default threshold_gb: {st.get('threshold_gb')!r}")
+if not isinstance(st.get("below_threshold"), bool):
+    fail(f"18 below_threshold: {st!r}")
+users = st.get("top_space_users") or []
+if not users or not all(u.get("owner") and u.get("name") for u in users):
+    fail(f"18 top_space_users: {users!r}")
+chg = st.get("changes_since_last_report") or {}
+if chg.get("has_previous") is not False:
+    fail(f"18 first report should have no previous: {chg!r}")
+dfdu = st.get("df_vs_du") or {}
+for key in ("live_scanned_bytes", "purgeable_bytes", "local_snapshots_count", "unaccounted_gap_bytes"):
+    if key not in dfdu:
+        fail(f"18 df_vs_du missing {key}: {dfdu!r}")
+proposed = st.get("proposed_cleanups") or []
+if any("keep-bot" in (c.get("path") or "") for c in proposed):
+    fail(f"18 proposed keep-bot: {proposed!r}")
+skipped = st.get("policy_skipped_items") or []
+if not any("keep-bot" in (s.get("path") or "") for s in skipped):
+    fail(f"18 policy_skipped_items: {st!r}")
+if not any("mine" in (c.get("path") or "") for c in proposed):
+    fail(f"18 mine cleanup missing: {proposed!r}")
+time.sleep(1.1)
+with open(f"{P18}/alpha/added.bin", "wb") as f:
+    f.write(b"\0" * 6000)
+err, text, st2 = rpc(p18, "disk_report", {"path": P18, "refresh": True, "mode": "full"})
+if err:
+    fail(f"18 second disk_report: {text}")
+chg2 = st2.get("changes_since_last_report") or {}
+if chg2.get("has_previous") is not True:
+    fail(f"18 second report missing previous: {chg2!r}")
+if not os.path.exists(f"{P18}/state/last-disk-report.json"):
+    fail("18 last-disk-report.json missing")
+print("[accept] PASS: check 18 disk_report")
+stop(p18)
+PY
+
 log "check 8–9: HTTP bearer auth"
 HTTP_DIR="$BASE/http"
 mkdir -p "$HTTP_DIR"

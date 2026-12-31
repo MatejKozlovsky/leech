@@ -1,0 +1,407 @@
+/// Read-only git worktree audit for MCP. Never fetch, pull, push, gc, or prune.
+namespace leech
+
+@derive(std.Json)
+pub struct SymlinkDep {
+    pub link_path: str
+    pub target_path: str
+    pub kind: str
+}
+
+@derive(std.Json)
+pub struct GitWorktreeAudit {
+    pub path: str
+    pub repo_root: str
+    pub is_worktree: bool
+    pub branch: str
+    pub is_dirty: bool
+    pub unpushed_commits: u64
+    pub is_merged: bool
+    pub symlink_dependencies: Vec<SymlinkDep>
+    pub size_bytes: u64
+    pub owner: str
+    pub safe_to_clean_hint: bool
+    pub safe_to_clean_reason: str
+}
+
+@derive(std.Json)
+pub struct AuditGitWorktreesResult {
+    pub roots: Vec<str>
+    pub skipped: Vec<str>
+    pub worktrees: Vec<GitWorktreeAudit>
+}
+
+fn audit_git_bin() -> str {
+    if std.os.target_os() == 1 { "/usr/bin/git" } else { "git" }
+}
+
+fn audit_run(program: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.timeout(mut cmd, 8_000_000_000)
+    for a in args { std.sys.arg(mut cmd, a) }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out { return .None }
+        return .Some(out)
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn audit_ok(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    if audit_run(program, args) is .Some(out) {
+        if out.status is .Code { code: 0 } { return .Some(out.stdout) }
+    }
+    .None
+}
+
+fn audit_git(path: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let win = std.os.target_os() == 2
+    let cmd = std.sys.command(if win { "C:\\Program Files\\Git\\cmd\\git.exe" } else if std.os.linux() { "env" } else { "/usr/bin/env" })
+    if win {
+        std.sys.arg(mut cmd, "--no-lazy-fetch")
+    } else {
+        let bin = audit_git_bin()
+        for a in ["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", bin] { std.sys.arg(mut cmd, a) }
+    }
+    std.sys.timeout(mut cmd, 8_000_000_000)
+    for a in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", path.clone()] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.timed_out { return .None }
+        if out.status is .Code { code: 0 } { return .Some(out.stdout.trim()) }
+        .None
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+fn audit_git_ok(path: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    audit_git(path, args) is .Some(_)
+}
+
+pub fn path_is_git_checkout(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("$path/.git") ?? false
+}
+
+fn path_lstat_kind(path: str) -> u16 needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(path, mut st) != 0 { return 0 }
+    std.sys.stat_mode(st) & 0xF000
+}
+
+fn path_is_symlink(path: str) -> bool needs { std.os.Libc } {
+    path_lstat_kind(path) == 0xA000
+}
+
+fn path_is_dir_nofollow(path: str) -> bool needs { std.os.Libc } {
+    path_lstat_kind(path) == 0x4000
+}
+
+fn path_is_file_nofollow(path: str) -> bool needs { std.os.Libc } {
+    path_lstat_kind(path) == 0x8000
+}
+
+fn list_dir_names(path: str) -> Vec<str> needs { std.sys.Process } {
+    let names: Vec<str> = []
+    let ls = if std.os.target_os() == 1 { "/bin/ls" } else { "ls" }
+    if audit_ok(ls, ["-1A", path.clone()]) is .Some(text) {
+        for line in text.split("\n") {
+            let name = line.trim()
+            if name == "" || name == "." || name == ".." { continue }
+            names.push(name)
+        }
+    }
+    names
+}
+
+fn read_symlink_target(path: str) -> str needs { std.sys.Process } {
+    let bin = if std.os.target_os() == 1 { "/usr/bin/readlink" } else { "readlink" }
+    if audit_ok(bin, [path.clone()]) is .Some(text) { return text.trim() }
+    ""
+}
+
+fn resolve_link_target(link_path: str, raw: str) -> str {
+    if raw.starts_with("/") { return std.path.normalize(raw) }
+    std.path.normalize(std.path.join(parent_dir(link_path), raw))
+}
+
+fn named_dep_kind(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "node_modules" { return "node_modules" }
+    if lower == ".venv" || lower == "venv" { return "venv" }
+    if lower == "target" { return "target" }
+    if lower == "vendor" { return "vendor" }
+    ""
+}
+
+fn scan_symlink_deps(root: str) -> Vec<SymlinkDep> needs { std.sys.Process, std.os.Libc } {
+    let deps: Vec<SymlinkDep> = []
+    scan_symlink_deps_at(root, root, 0, mut deps)
+    deps
+}
+
+fn scan_symlink_deps_at(root: str, dir: str, depth: u64, mut deps: Vec<SymlinkDep>) needs { std.sys.Process, std.os.Libc } {
+    if depth > 2 { return }
+    if !path_is_dir_nofollow(dir) { return }
+    for name in list_dir_names(dir) {
+        if name == ".git" { continue }
+        let child = std.path.join(dir, name)
+        if path_is_symlink(child) {
+            let raw = read_symlink_target(child)
+            let target = if raw == "" { "" } else { resolve_link_target(child, raw) }
+            let named = named_dep_kind(name)
+            let outside = target != "" && !under_root(target, root) && target != strip_slash(root)
+            let kind = if named != "" { named } else if outside { "outside" } else { "inside" }
+            deps.push(SymlinkDep { link_path: child.clone(), target_path: target, kind })
+            continue
+        }
+        if depth < 2 && path_is_dir_nofollow(child) {
+            scan_symlink_deps_at(root, child, depth + 1, mut deps)
+        }
+    }
+}
+
+fn risky_symlink_deps(deps: Vec<SymlinkDep>) -> bool {
+    for d in deps {
+        if d.kind == "node_modules" || d.kind == "venv" || d.kind == "target" || d.kind == "vendor" { return true }
+        if d.kind == "outside" { return true }
+    }
+    false
+}
+
+fn git_branch_or_sha(path: str) -> str needs { std.sys.Process } {
+    if audit_git(path, ["branch", "--show-current"]) is .Some(branch) {
+        if branch != "" { return branch }
+    }
+    if audit_git(path, ["rev-parse", "--verify", "HEAD"]) is .Some(sha) {
+        if sha != "" { return "detached:$sha" }
+    }
+    "unknown"
+}
+
+fn git_rev_exists(path: str, rev: str) -> bool needs { std.sys.Process } {
+    audit_git_ok(path, ["rev-parse", "--verify", "--quiet", rev.clone()])
+}
+
+fn git_count_ahead(path: str, base: str) -> u64 needs { std.sys.Process } {
+    if audit_git(path, ["rev-list", "--count", "$base..HEAD"]) is .Some(text) {
+        return std.num.parse_u64(text.trim()) ?? 0
+    }
+    0
+}
+
+fn git_unpushed_commits(path: str) -> u64 needs { std.sys.Process } {
+    if audit_git(path, ["rev-parse", "--symbolic-full-name", "@{upstream}"]) is .Some(up) {
+        if up != "" { return git_count_ahead(path, up) }
+    }
+    if git_rev_exists(path, "origin/main") { return git_count_ahead(path, "origin/main") }
+    if git_rev_exists(path, "origin/master") { return git_count_ahead(path, "origin/master") }
+    0
+}
+
+fn git_on_mainline(path: str) -> bool needs { std.sys.Process } {
+    let branch = git_branch_or_sha(path)
+    branch == "main" || branch == "master"
+}
+
+fn git_is_merged(path: str) -> bool needs { std.sys.Process } {
+    if git_on_mainline(path) { return false }
+    let head = audit_git(path, ["rev-parse", "--verify", "HEAD"]) ?? return false
+    if head == "" { return false }
+    for rev in ["main", "master", "origin/main", "origin/master"] {
+        let name = rev.clone()
+        if !git_rev_exists(path, name.clone()) { continue }
+        if audit_git_ok(path, ["merge-base", "--is-ancestor", head.clone(), name]) { return true }
+    }
+    false
+}
+
+fn git_common_repo_root(path: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let top = audit_git(path, ["rev-parse", "--show-toplevel"]) ?? path.clone()
+    let common_raw = audit_git(path, ["rev-parse", "--git-common-dir"]) ?? ".git"
+    let common = if common_raw.starts_with("/") { common_raw.clone() } else { std.path.normalize(std.path.join(top.clone(), common_raw)) }
+    if common.ends_with("/.git") { return parent_dir(common) }
+    if common.ends_with(".git") && parent_dir(common) != "" { return parent_dir(common) }
+    top
+}
+
+fn git_is_linked_worktree(path: str) -> bool needs { std.os.Libc } {
+    path_is_file_nofollow("$path/.git")
+}
+
+fn checkout_size_bytes(path: str, now: u32) -> u64 needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
+    match path_tree_meta(path, now) {
+        .Ok((bytes, _)) => bytes
+        .Err(_) => 0
+    }
+}
+
+fn safe_clean_reason(row: GitWorktreeAudit) -> (bool, str) {
+    if row.is_dirty { return (false, "keep: dirty worktree") }
+    if row.unpushed_commits > 0 { return (false, "keep: unpushed commits") }
+    if !row.is_merged { return (false, "keep: not merged into main/master") }
+    if risky_symlink_deps(row.symlink_dependencies.clone()) { return (false, "keep: risky symlink dependencies") }
+    (true, "merged, clean, pushed, no risky symlinks")
+}
+
+fn audit_one_checkout(path: str, policy: Policy, now: u32) -> GitWorktreeAudit needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks, Folder, std.sys.Clock } {
+    let deps = scan_symlink_deps(path)
+    let row = GitWorktreeAudit {
+        path: path.clone(),
+        repo_root: git_common_repo_root(path),
+        is_worktree: git_is_linked_worktree(path),
+        branch: git_branch_or_sha(path),
+        is_dirty: git_dirty(path),
+        unpushed_commits: git_unpushed_commits(path),
+        is_merged: git_is_merged(path),
+        symlink_dependencies: deps,
+        size_bytes: checkout_size_bytes(path, now),
+        owner: attribute_owner(path, policy),
+        safe_to_clean_hint: false,
+        safe_to_clean_reason: "",
+    }
+    let (hint, reason) = safe_clean_reason(row.clone())
+    GitWorktreeAudit { safe_to_clean_hint: hint, safe_to_clean_reason: reason, ..row }
+}
+
+fn push_unique_path(mut paths: Vec<str>, path: str) {
+    let p = strip_slash(path)
+    if p == "" { return }
+    if paths.contains(p.clone()) { return }
+    paths.push(p)
+}
+
+fn discover_git_checkouts(root: str, excluded: Vec<str>, mut found: Vec<str>, start: u64) -> u64 needs { std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env } {
+    let visited = start
+    if visited > 20_000 { return visited }
+    if path_is_excluded(root, excluded) { return visited }
+    if path_is_symlink(root) { return visited }
+    if !path_is_dir_nofollow(root) { return visited }
+    visited += 1
+    if path_is_git_checkout(root) {
+        push_unique_path(mut found, root.clone())
+    }
+    for name in list_dir_names(root) {
+        if name == ".git" { continue }
+        let child = std.path.join(root, name)
+        if path_is_excluded(child, excluded) { continue }
+        if path_is_symlink(child) { continue }
+        if path_is_dir_nofollow(child) {
+            visited = discover_git_checkouts(child, excluded.clone(), mut found, visited)
+        }
+    }
+    visited
+}
+
+fn add_listed_worktrees(repo: str, read: ReadRoots, excluded: Vec<str>, mut found: Vec<str>) needs { std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    if audit_git(repo, ["worktree", "list", "--porcelain"]) is .Some(text) {
+        for line in text.split("\n") {
+            let t = line.trim()
+            if !t.starts_with("worktree ") { continue }
+            let wt = t["worktree ".len()..t.len()].trim()
+            if wt == "" { continue }
+            if path_is_excluded(wt, excluded) { continue }
+            if !read.allows(wt) { continue }
+            push_unique_path(mut found, wt)
+        }
+    }
+}
+
+fn collect_audit_roots(launch: McpLaunch, roots: Option<Vec<str>>, path: Option<str>) -> Result<(Vec<str>, Vec<str>), str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let requested: Vec<str> = []
+    if path is .Some(p) && p != "" { requested.push(p.clone()) }
+    if roots is .Some(list) {
+        for r in list {
+            if r != "" && !requested.contains(r.clone()) { requested.push(r.clone()) }
+        }
+    }
+    if requested.is_empty() {
+        for r in launch.read.roots { requested.push(r.clone()) }
+    }
+    if requested.is_empty() { return .Err("no automation read roots; pass --automation-read-root DIR") }
+    let resolved: Vec<str> = []
+    let skipped: Vec<str> = []
+    let policy = load_active_policy(launch).policy
+    let excluded = expanded_excluded_paths(policy)
+    for raw in requested {
+        match launch.read.resolve(raw) {
+            .Ok(canon) => {
+                if path_is_excluded(canon, excluded.clone()) {
+                    skipped.push("$canon: excluded by policy")
+                } else {
+                    resolved.push(canon)
+                }
+            }
+            .Err(problem) => return .Err("$raw: $problem")
+        }
+    }
+    .Ok((resolved, skipped))
+}
+
+pub fn audit_git_worktrees(
+    launch: McpLaunch,
+    roots: Option<Vec<str>>,
+    path: Option<str>,
+    now: u32,
+) -> Result<AuditGitWorktreesResult, str> needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.os.Libc, std.tasks.Tasks, Folder, std.sys.Clock } {
+    let (scan_roots, skipped) = collect_audit_roots(launch, roots, path)?
+    let policy = load_active_policy(launch).policy
+    let excluded = expanded_excluded_paths(policy)
+    let found: Vec<str> = []
+    for root in scan_roots.clone() {
+        let _ = discover_git_checkouts(root, excluded.clone(), mut found, 0)
+    }
+    for repo in found.clone() {
+        add_listed_worktrees(repo, launch.read, excluded.clone(), mut found)
+    }
+    let rows: Vec<GitWorktreeAudit> = []
+    for checkout in found {
+        if path_is_excluded(checkout, excluded.clone()) { continue }
+        if !path_is_git_checkout(checkout) { continue }
+        rows.push(audit_one_checkout(checkout, policy, now))
+    }
+    .Ok(AuditGitWorktreesResult { roots: scan_roots, skipped, worktrees: rows })
+}
+
+pub fn summarize_audit_git_worktrees(report: AuditGitWorktreesResult) -> str {
+    "Audited ${report.worktrees.len()} git checkout(s) under ${report.roots.len()} root(s)"
+}
+
+fn sanitize_bundle_stem(path: str) -> str {
+    let raw = path_last_name(path)
+    let buf = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_alnum(b) || b == 45 || b == 95 || b == 46 {
+            buf.push_byte(b)
+        } else {
+            buf.push_byte(95)
+        }
+    }
+    let out = std.text.from_utf8_lossy(buf.view_of())
+    if out == "" { "repo" } else { out }
+}
+
+pub fn planned_git_bundle_path(state_dir: str, target: str, now: u32, index: u64) -> str {
+    let stem = sanitize_bundle_stem(target)
+    "$state_dir/git-bundles/$stem-$now-$index.bundle"
+}
+
+pub fn create_git_head_bundle(target: str, bundle_path: str) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let parent = parent_dir(bundle_path)
+    let _ = std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return .Err("cannot create git-bundles directory") }
+    let win = std.os.target_os() == 2
+    let cmd = std.sys.command(if win { "C:\\Program Files\\Git\\cmd\\git.exe" } else { audit_git_bin() })
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    for a in ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", target.clone(), "bundle", "create", bundle_path.clone(), "HEAD"] {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .Err("git bundle create did not start") }
+    if !(out.status is .Code { code: 0 }) {
+        let err = out.stderr.trim()
+        if err == "" { return .Err("git bundle create failed") }
+        return .Err("git bundle create failed: $err")
+    }
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(bundle_path, mut st) != 0 { return .Err("git bundle file missing after create") }
+    if std.sys.stat_size(st).to_u64() == 0 { return .Err("git bundle file is empty") }
+    .Ok(())
+}

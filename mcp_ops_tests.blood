@@ -1,0 +1,1268 @@
+/// Tests for MCP policy, owner attribution, and df-vs-du explanation.
+namespace leech
+
+test "default policy protects os.update snapshots and macOS private folders" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let p = default_policy()
+        assert snapshot_is_protected("com.apple.os.update-ABC", p.protected_snapshot_prefixes)
+        assert snapshot_is_protected("com.apple.os.update-XYZ", [])
+        let joined = ""
+        for path in p.protected_paths { joined.push("$path\n") }
+        for path in p.excluded_scan_paths { joined.push("$path\n") }
+        assert joined.contains("Library/Containers")
+        assert joined.contains("Library/Group Containers")
+        assert joined.contains("CoreSimulator")
+        assert p.protected_snapshot_prefixes.contains("com.apple.os.update")
+    }
+}
+
+test "policy file loads MKV keep decision and example schema" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let dir = std.r#test.TempDir.with_prefix("leech-policy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let raw = std.sys.Fs.read("docs/policy.example.json")?
+        std.sys.Fs.write("$state_dir/policy.json", raw)?
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write: WriteRoots.new(),
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: false,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let loaded = load_active_policy(launch)
+        assert loaded.found_custom_file
+        assert loaded.policy.user_decisions.len() >= 1
+        assert loaded.policy.other_bots.len() >= 1
+        let mkv = "${expand_policy_path("~/Downloads")}/movie.mkv"
+        let why = policy_block_reason(mkv, loaded.policy)
+        match why {
+            .Some(reason) => assert reason.contains("MKV") || reason.contains("keep")
+            .None => assert false
+        }
+        let other = policy_block_reason("/Volumes/BotScratch/example-bot/cache", loaded.policy)
+        match other {
+            .Some(reason) => assert reason.contains("example-bot") || reason.contains("other bot")
+            .None => assert false
+        }
+    }
+}
+
+test "get_policy reports built-in defaults when no file exists" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let dir = std.r#test.TempDir.with_prefix("leech-policy-default")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write: WriteRoots.new(),
+            state_dir,
+            protect: [],
+            allow_delete: false,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let loaded = load_active_policy(launch)
+        assert !loaded.found_custom_file
+        assert snapshot_is_protected("com.apple.os.update-1", loaded.policy.protected_snapshot_prefixes)
+    }
+}
+
+test "owner attribution covers BotScratch, GitHub, OrbStack, Docker, and custom rules" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let mut_policy = default_policy()
+        mut_policy.owner_rules.push(OwnerRule { pattern_type: "prefix", path: "/tmp/custom-owner-root", owner: "CustomOwner" })
+        // File rules are normally prepended; test attribute_owner against a policy whose rules start with the custom prefix.
+        let rules: Vec<OwnerRule> = [OwnerRule { pattern_type: "prefix", path: "/tmp/custom-owner-root", owner: "CustomOwner" }]
+        for r in default_owner_rules() { rules.push(r.clone()) }
+        let policy = Policy {
+            protected_paths: mut_policy.protected_paths,
+            excluded_scan_paths: mut_policy.excluded_scan_paths,
+            protected_snapshot_prefixes: mut_policy.protected_snapshot_prefixes,
+            user_decisions: [],
+            other_bots: [],
+            owner_rules: rules,
+        }
+        assert attribute_owner("/Volumes/BotScratch/game-master/cache", policy) == "game-master"
+        let home = std.sys.Env.var("HOME") ?? "/Users/example"
+        assert attribute_owner("$home/Documents/GitHub/leech/src", policy) == "leech"
+        assert attribute_owner("$home/OrbStack/data", policy) == "OrbStack"
+        assert attribute_owner("$home/.orbstack/foo", policy) == "OrbStack"
+        assert attribute_owner("/Users/pat/OrbStack/vm", policy) == "OrbStack"
+        assert attribute_owner("$home/.docker/desktop", policy) == "Docker"
+        assert attribute_owner("/tmp/custom-owner-root/item", policy) == "CustomOwner"
+    }
+}
+
+test "largest_entries by_owner aggregates attributed rows" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let policy = default_policy()
+        let rows: Vec<EntryRow> = [
+            EntryRow { path: "/Volumes/BotScratch/game-master/a", bytes: 100, size: "100 B", modified_unix: 1, directory: true, owner: "" },
+            EntryRow { path: "/Volumes/BotScratch/game-master/b", bytes: 50, size: "50 B", modified_unix: 1, directory: true, owner: "" },
+            EntryRow { path: "/Volumes/BotScratch/other-bot/c", bytes: 20, size: "20 B", modified_unix: 1, directory: true, owner: "" },
+        ]
+        let owned = annotate_entry_owners(rows, policy)
+        assert owned[0].owner == "game-master"
+        let summary = summarize_by_owner(owned)
+        let gm: Option<OwnerTotal> = .None
+        for s in summary { if s.owner == "game-master" { gm = .Some(s.clone()) } }
+        let row = gm ?? { assert false; return }
+        assert row.total_bytes == 150
+        assert row.entry_count == 2
+    }
+}
+
+test "changes_since owner deltas rank by absolute growth" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let policy = default_policy()
+        let root = "/Volumes/BotScratch"
+        let before = SnapshotRecord {
+            root: root.clone(),
+            scanned_at_unix: 1,
+            scan_ms: 1,
+            total_bytes: 100,
+            bloat_bytes: 0,
+            cleanup_estimate_bytes: 0,
+            trash_estimate_bytes: 0,
+            folders: [
+                SnapshotFolder { path: "/Volumes/BotScratch/game-master", bytes: 10 },
+                SnapshotFolder { path: "/Volumes/BotScratch/other-bot", bytes: 40 },
+            ],
+            cleanup_categories: [],
+        }
+        let after = SnapshotRecord {
+            root: root.clone(),
+            scanned_at_unix: 2,
+            scan_ms: 1,
+            total_bytes: 200,
+            bloat_bytes: 0,
+            cleanup_estimate_bytes: 0,
+            trash_estimate_bytes: 0,
+            folders: [
+                SnapshotFolder { path: "/Volumes/BotScratch/game-master", bytes: 80 },
+                SnapshotFolder { path: "/Volumes/BotScratch/other-bot", bytes: 30 },
+            ],
+            cleanup_categories: [],
+        }
+        let deltas = owner_deltas_from_snapshots(before, after, policy)
+        assert deltas.len() >= 2
+        assert deltas[0].owner == "game-master"
+        assert deltas[0].delta_bytes == 70
+        let summary = summarize_changes(ChangesReport {
+            path: root,
+            scanned_at_unix: 2,
+            from_cache: false,
+            baseline_scanned_at_unix: 1,
+            baseline_file: "",
+            total_bytes_before: 100,
+            total_bytes_after: 200,
+            total_delta: 100,
+            folders: [],
+            new_large_folders: [],
+            owner_deltas: deltas,
+        })
+        assert summary.contains("game-master")
+    }
+}
+
+test "other_bots are skipped in reclaim_estimate and plan_cleanup" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-other-bot")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/other-bot/node_modules/pkg")?
+        std.sys.Fs.write("$root/other-bot/package.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("$root/other-bot/node_modules/pkg/x.bin", std.bytes.Bytes.zeroed(200_000).into_vec())?
+        std.sys.Fs.make_dir_all("$root/mine/node_modules/pkg")?
+        std.sys.Fs.write("$root/mine/package.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("$root/mine/node_modules/pkg/y.bin", std.bytes.Bytes.zeroed(200_000).into_vec())?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let (d, _) = finish_scan_disk(root, 1_900_000_000)
+        let scan_root = d.root.clone()
+        let policy_json = "{\"other_bots\":[{\"name\":\"other-bot\",\"path_prefix\":\"$scan_root/other-bot\"}]}"
+        std.sys.Fs.write("$state_dir/policy.json", std.bytes.of_str(policy_json))?
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write: WriteRoots.new(),
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let loaded = load_active_policy(launch)
+        assert loaded.found_custom_file
+        assert loaded.policy.other_bots.len() >= 1
+        let acq = AcquiredScan {
+            cache_key: "",
+            held_disk: .None,
+            scope: 0,
+            scanned_at_unix: 1_900_000_000,
+            scan_ms: 1,
+            from_cache: false,
+            resolved_path: scan_root.clone(),
+            diagnostics: ScanDiagnostics {},
+        }
+        let f = Filters { size: 0, age: 0, categories: 0, query: "", trees: false }
+        let candidates = cleanup_candidates(mut d, f, false)
+        let probe: Vec<CleanupRow> = []
+        for c in candidates { probe.push(c.clone()) }
+        probe.push(CleanupRow {
+            path: "$scan_root/other-bot/node_modules",
+            bytes: 200_000,
+            size: "200 KB",
+            category: "node_modules",
+            reason: "Comes back with npm install",
+            age_days: 1,
+            matched: true,
+            removable: true,
+            inspect_only: false,
+            worktree: false,
+        })
+        let (_, cleanup_skipped) = filter_cleanup_by_policy(probe, loaded.policy)
+        let skipped_bot = false
+        for s in cleanup_skipped {
+            if s.path.contains("other-bot") { skipped_bot = true }
+        }
+        assert skipped_bot
+        let est = reclaim_estimate_with_policy(mut d, acq, .Fake { snapshots: [], delete_fail: false }, 50, loaded.policy)
+        for row in est.rows {
+            if row.path.contains("other-bot") { assert row.inspect_only }
+        }
+        for s in est.policy_skipped {
+            if s.path.contains("other-bot") { skipped_bot = true }
+        }
+        let write = WriteRoots.new()
+        assert WriteRoots.add(mut write, root) is .Ok(_)
+        let plan_launch = McpLaunch {
+            read: ReadRoots.new(),
+            write,
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let (plan_res, _) = plan_cleanup(plan_launch, PlanStore { plans: [] }, ScanCache {}, ["$scan_root/other-bot/node_modules"], "trash", 1_900_000_100, .Real)
+        match plan_res {
+            .Err(msg) => assert msg.contains("no valid") || msg.contains("other")
+            .Ok((plan, _)) => {
+                assert plan.items.is_empty() || plan.rejected.len() >= 1
+                let rejected_bot = false
+                for r in plan.rejected { if r.contains("other-bot") || r.contains("other bot") { rejected_bot = true } }
+                assert rejected_bot
+            }
+        }
+    }
+}
+
+test "plan_cleanup refuses MKV keep decisions and protected paths" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-mkv-keep")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/Downloads")?
+        std.sys.Fs.write("$root/Downloads/clip.mkv", std.bytes.Bytes.zeroed(1000).into_vec())?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let policy_json = "{\"user_decisions\":[{\"id\":\"keep-mkv\",\"path_prefix\":\"$root/Downloads\",\"file_ext\":\".mkv\",\"action\":\"keep\",\"reason\":\"User decision: keep MKV files in ~/Downloads\"}]}"
+        std.sys.Fs.write("$state_dir/policy.json", std.bytes.of_str(policy_json))?
+        let write = WriteRoots.new()
+        assert WriteRoots.add(mut write, root) is .Ok(_)
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write,
+            state_dir,
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let (plan_res, _) = plan_cleanup(launch, PlanStore { plans: [] }, ScanCache {}, ["$root/Downloads/clip.mkv"], "trash", 1_900_000_200, .Real)
+        match plan_res {
+            .Err(_) => {}
+            .Ok((plan, _)) => {
+                let hit = false
+                for r in plan.rejected { if r.contains("MKV") || r.contains("keep") { hit = true } }
+                assert hit
+            }
+        }
+        assert std.sys.Fs.exists("$root/Downloads/clip.mkv") ?? false
+    }
+}
+
+test "delete_local_snapshot refuses com.apple.os.update even without a policy file" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume } {
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write: WriteRoots.new(),
+            state_dir: "/no-such-leech-policy-state",
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: true,
+        }
+        match delete_local_snapshot(launch, PlanStore { plans: [] }, "com.apple.os.update-ABC", "plan", "x", 1, .Fake { snapshots: [], delete_fail: false }) {
+            .Err(msg) => assert msg.contains("protected") || msg.contains("os.update")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "diskutil plist parser reads integer keys and purgeable math" {
+    let plist = "<?xml version=\"1.0\"?><plist><dict>
+	<key>VolumeAvailableCapacity</key>
+	<integer>1000</integer>
+	<key>VolumeAvailableCapacityForImportantUsage</key>
+	<integer>1500</integer>
+	<key>APFSContainerFree</key>
+	<integer>9</integer>
+</dict></plist>"
+    assert plist_u64_for_key(plist, "VolumeAvailableCapacity") == .Some(1000)
+    assert plist_u64_for_key(plist, "VolumeAvailableCapacityForImportantUsage") == .Some(1500)
+    assert purgeable_from_diskutil_plist(plist) == 500
+    let fallback = "<plist><dict><key>Purgeable</key><integer>42</integer></dict></plist>"
+    assert purgeable_from_diskutil_plist(fallback) == 42
+}
+
+test "df vs du gap math and snapshot_growth_alert" {
+    assert df_du_gap(1000, 400, 100) == 500
+    assert df_du_gap(100, 80, 50) == 0
+    let (no_snap, _) = snapshot_growth_alert_from(10, 100, 50, 110, 0)
+    assert !no_snap
+    let (alert, reason) = snapshot_growth_alert_from(100, 500, 180, 510, 2)
+    assert alert
+    assert reason.contains("grew faster")
+    let (quiet, _) = snapshot_growth_alert_from(100, 500, 110, 600, 2)
+    assert !quiet
+    let snaps: Vec<LocalSnapshot> = [
+        LocalSnapshot { id: "com.apple.TimeMachine.2024-01-01-000000.local", date: "2024-01-01T00:00:00", kind: "timemachine", deletable: true },
+    ]
+    let first = explain_disk_usage_from_parts("/tmp", "/", 2000, 500, 400, 100, snaps.clone(), .None, false, 1, "full")
+    assert first.df_used_bytes == 1500
+    assert first.unaccounted_gap_bytes == 1000
+    assert first.local_snapshots.count == 1
+    assert first.local_snapshots.estimated_snapshot_held_bytes == 1000
+    assert !first.snapshot_growth_alert
+    let prev = DfDuHistoryRecord { path: "/tmp", at_unix: 1, unaccounted_gap_bytes: 100, live_scanned_bytes: 400, purgeable_bytes: 100, snapshot_count: 1 }
+    let second = explain_disk_usage_from_parts("/tmp", "/", 3000, 500, 410, 100, snaps, .Some(prev), false, 2, "full")
+    assert second.snapshot_growth_alert
+}
+
+test "MCP catalog lists get_policy and explain_disk_usage as read-only" {
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let catalog = build_mcp_catalog(launch)?
+    let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+    let _ = session.take_outbound()
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    let lines = std.bytes.Bytes.new()
+    for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())) }
+    let text = lines.into_str_lossy()
+    assert text.contains("get_policy")
+    assert text.contains("explain_disk_usage")
+    assert text.contains("audit_git_worktrees")
+    assert text.contains("disk_report")
+    assert !text.contains("plan_move_archive")
+}
+
+fn ops_botscratch_available() -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("/Volumes/BotScratch/disk-saver") ?? false
+}
+
+fn ops_botscratch_root(tag: str) -> Result<str, str> needs { std.sys.Fs } {
+    let root = "/Volumes/BotScratch/disk-saver/leech-test-tmp-$tag"
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => return .Err("cannot create test root") }
+    .Ok(root)
+}
+
+fn ops_cleanup_botscratch(root: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove_tree(root) catch { std.sys.IoError { .. } => () }
+}
+
+fn ops_git(args: Vec<str>) -> str needs { std.sys.Process } {
+    run_tool(if std.os.target_os() == 1 { "/usr/bin/git" } else { "git" }, args)
+}
+
+fn ops_sha256(path: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    match file_sha256(path) {
+        .Ok(v) => v
+        .Err(_) => ""
+    }
+}
+
+fn run_tool_stdout(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status is .Code { code: 0 } { return out.stdout }
+        ""
+    } catch { std.sys.IoError { .. } => "" }
+}
+
+fn check_git_audit(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, Folder, std.sys.FsSys, std.sys.Env, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let main = "$root/main"
+    let side = "$root/side"
+    if ops_git(["init", "-q", "-b", "main", main.clone()]) != "" { return .Err("git init failed") }
+    std.sys.Fs.write("$main/.gitignore", std.bytes.of_str("node_modules\n"))?
+    if ops_git(["-C", main.clone(), "add", ".gitignore"]) != "" { return .Err("git add gitignore failed") }
+    if ops_git(["-C", main.clone(), "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "base"]) != "" { return .Err("git commit failed") }
+    if ops_git(["-C", main.clone(), "checkout", "-qb", "feature"]) != "" { return .Err("git checkout feature failed") }
+    std.sys.Fs.write("$main/feature.txt", std.bytes.of_str("feature"))?
+    if ops_git(["-C", main.clone(), "add", "feature.txt"]) != "" { return .Err("git add failed") }
+    if ops_git(["-C", main.clone(), "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "feature"]) != "" { return .Err("git feature commit failed") }
+    if ops_git(["-C", main.clone(), "checkout", "-q", "main"]) != "" { return .Err("git checkout main failed") }
+    if ops_git(["-C", main.clone(), "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "merge", "-q", "feature"]) != "" { return .Err("git merge failed") }
+    if ops_git(["-C", main.clone(), "worktree", "add", "-q", side.clone(), "feature"]) != "" { return .Err("git worktree add failed") }
+    std.sys.Fs.make_dir_all("$root/shared-modules")?
+    std.sys.Fs.write("$root/shared-modules/pkg.js", std.bytes.of_str("ok"))?
+    if std.os.target_os() != 2 { std.sys.Fs.symlink("$root/shared-modules", "$side/node_modules")? }
+    std.sys.Fs.write("$side/dirty.txt", std.bytes.of_str("dirty"))?
+    let read = ReadRoots.new()
+    if ReadRoots.add(mut read, root) is .Err(problem) { return .Err(problem) }
+    let launch = McpLaunch {
+        read,
+        write: WriteRoots.new(),
+        state_dir: "$root/state",
+        protect: [],
+        allow_delete: false,
+        allow_permanent_delete: false,
+        allow_snapshot_delete: false,
+    }
+    std.sys.Fs.make_dir_all(launch.state_dir)?
+    let dirty_report = match audit_git_worktrees(launch, .None, .Some(root.clone()), 1_900_000_300) {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    let dirty_side: Option<GitWorktreeAudit> = .None
+    let main_row: Option<GitWorktreeAudit> = .None
+    for row in dirty_report.worktrees {
+        if row.path.contains("/side") { dirty_side = .Some(row.clone()) }
+        if row.path.contains("/main") { main_row = .Some(row.clone()) }
+    }
+    let side_dirty = dirty_side ?? return .Err("missing dirty side worktree count=${dirty_report.worktrees.len()}")
+    if !side_dirty.is_worktree { return .Err("side is not a worktree") }
+    if !side_dirty.is_dirty { return .Err("side is not dirty") }
+    if side_dirty.size_bytes == 0 { return .Err("side size is 0") }
+    if side_dirty.owner == "" { return .Err("side owner empty") }
+    if side_dirty.safe_to_clean_hint { return .Err("dirty side marked safe") }
+    let saw_nm = false
+    for dep in side_dirty.symlink_dependencies {
+        if dep.kind == "node_modules" || dep.link_path.ends_with("node_modules") { saw_nm = true }
+    }
+    if std.os.target_os() != 2 && !saw_nm { return .Err("missing node_modules symlink") }
+    let main_audit = main_row ?? return .Err("missing main checkout")
+    if main_audit.is_worktree { return .Err("main marked worktree") }
+    if main_audit.is_merged { return .Err("main marked merged") }
+    let _ = std.sys.Fs.remove("$side/dirty.txt") catch { std.sys.IoError { .. } => () }
+    if ops_git(["-C", main.clone(), "update-ref", "refs/remotes/origin/main", "HEAD"]) != "" { return .Err("update-ref failed") }
+    if ops_git(["-C", side.clone(), "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "ahead", "--allow-empty"]) != "" { return .Err("ahead commit failed") }
+    let ahead_report = match audit_git_worktrees(launch, .Some([root.clone()]), .None, 1_900_000_301) {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    let ahead_side: Option<GitWorktreeAudit> = .None
+    for row in ahead_report.worktrees {
+        if row.path.contains("/side") { ahead_side = .Some(row.clone()) }
+    }
+    let side_ahead = ahead_side ?? return .Err("missing ahead worktree")
+    if side_ahead.is_dirty { return .Err("ahead side still dirty") }
+    if side_ahead.unpushed_commits < 1 { return .Err("unpushed count ${side_ahead.unpushed_commits}") }
+    if ops_git(["-C", main.clone(), "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "merge", "-q", "feature"]) != "" { return .Err("merge ahead failed") }
+    if ops_git(["-C", main.clone(), "update-ref", "refs/remotes/origin/main", "HEAD"]) != "" { return .Err("update-ref merged failed") }
+    let merged_report = match audit_git_worktrees(launch, .None, .Some(root.clone()), 1_900_000_302) {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    let merged_side: Option<GitWorktreeAudit> = .None
+    for row in merged_report.worktrees {
+        if row.path.contains("/side") { merged_side = .Some(row.clone()) }
+    }
+    let side_merged = merged_side ?? return .Err("missing merged worktree")
+    if !side_merged.is_merged { return .Err("side not merged branch=${side_merged.branch}") }
+    if side_merged.unpushed_commits != 0 { return .Err("merged still unpushed") }
+    if side_merged.is_dirty { return .Err("merged side dirty") }
+    .Ok(())
+}
+
+test "audit_git_worktrees reports dirty, unpushed, merged, symlink, size, and owner" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("git-audit") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            match check_git_audit(root)? {
+                .Ok(()) => {}
+                .Err(_) => { assert false; return }
+            }
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-git-audit")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            match check_git_audit(dir.path())? {
+                .Ok(()) => {}
+                .Err(_) => { assert false; return }
+            }
+        }
+    }
+}
+
+fn check_git_bundle_cleanup(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, Folder, std.sys.FsSys, std.sys.Env, std.tasks.Tasks, std.sys.Clock, Volume } fails { std.sys.IoError } {
+    let main = "$root/main"
+    let side = "$root/side"
+    if ops_git(["init", "-q", "-b", "main", main.clone()]) != "" { return .Err("git init failed") }
+    if ops_git(["-C", main.clone(), "-c", "user.name=Test", "-c", "user.email=t@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "base", "--allow-empty"]) != "" { return .Err("git commit failed") }
+    if ops_git(["-C", main.clone(), "worktree", "add", "-qb", "side", side.clone()]) != "" { return .Err("git worktree add failed") }
+    let write = WriteRoots.new()
+    if WriteRoots.add(mut write, root) is .Err(problem) { return .Err(problem) }
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let launch = McpLaunch {
+        read: ReadRoots.new(),
+        write,
+        state_dir: state_dir.clone(),
+        protect: [],
+        allow_delete: true,
+        allow_permanent_delete: true,
+        allow_snapshot_delete: false,
+    }
+    let now: u32 = 1_900_000_400
+    let (plan_res, _) = plan_cleanup(launch, PlanStore { plans: [] }, ScanCache {}, [side.clone()], "delete", now, .Real)
+    let (plan, store) = match plan_res {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    if plan.items.len() != 1 || !plan.items[0].requires_git_bundle || !plan.items[0].backup_bundle_path.contains("git-bundles") {
+        return .Err("plan missing git bundle")
+    }
+    match apply_cleanup(launch, move store, plan.plan_id, plan.confirm_phrase, true, now, .Real) {
+        .Ok((out, _)) => {
+            if out.items.len() != 1 || !out.items[0].ok || out.backup_bundle_paths.len() != 1 { return .Err("apply cleanup failed") }
+            let bundle = out.backup_bundle_paths[0].clone()
+            if !(std.sys.Fs.exists(bundle) ?? false) { return .Err("bundle missing") }
+            let raw = std.sys.Fs.read(bundle) ?? []
+            if raw.len() == 0 { return .Err("bundle empty") }
+            if ops_git(["bundle", "verify", bundle]) != "" { return .Err("bundle verify failed") }
+            if std.sys.Fs.exists(side) ?? false { return .Err("worktree still present") }
+            .Ok(())
+        }
+        .Err(problem) => .Err(problem)
+    }
+}
+
+test "plan_cleanup and apply_cleanup bundle a git worktree before removal" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("git-bundle") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_git_bundle_cleanup(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-git-bundle")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_git_bundle_cleanup(dir.path())? is .Ok(_)
+        }
+    }
+}
+
+fn check_plain_move(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, Folder, std.sys.FsSys, std.sys.Env, Volume } fails { std.sys.IoError } {
+    let source = "$root/source"
+    let target = "$root/target"
+    std.sys.Fs.make_dir_all(source)?
+    std.sys.Fs.make_dir_all(target)?
+    std.sys.Fs.write("$source/hello.txt", std.bytes.of_str("hello-move"))?
+    std.sys.Fs.write("$source/.env", std.bytes.of_str("dummy-env"))?
+    std.sys.Fs.write("$source/foo.key", std.bytes.of_str("dummy-key"))?
+    let read = ReadRoots.new()
+    if ReadRoots.add(mut read, root) is .Err(problem) { return .Err(problem) }
+    let write = WriteRoots.new()
+    if WriteRoots.add(mut write, root) is .Err(problem) { return .Err(problem) }
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let launch = McpLaunch {
+        read,
+        write,
+        state_dir: state_dir.clone(),
+        protect: [],
+        allow_delete: true,
+        allow_permanent_delete: true,
+        allow_snapshot_delete: false,
+    }
+    let now: u32 = 1_900_000_500
+    let plan = match plan_move_archive(launch, MovePlanStore { plans: [] }, source.clone(), target.clone(), "none", false, true, now) {
+        .Ok((p, _)) => p
+        .Err(problem) => return .Err(problem)
+    }
+    if plan.file_count != 1 || plan.skipped_secrets.len() != 2 { return .Err("plan scan mismatch") }
+    if plan.target_encrypted != .Some(true) && plan.unencrypted_target_warning is .None { return .Err("missing unencrypted warning") }
+    match apply_move_archive(launch, MovePlanStore { plans: [plan.clone()] }, plan.plan_token, true, now) {
+        .Ok((out, _)) => {
+            if !out.ok || !out.verified { return .Err("plain apply failed") }
+        }
+        .Err(problem) => return .Err(problem)
+    }
+    if !(std.sys.Fs.exists("$target/source/hello.txt") ?? false) { return .Err("copied file missing") }
+    if std.sys.Fs.exists("$target/source/.env") ?? false { return .Err(".env was copied") }
+    if std.sys.Fs.exists("$target/source/foo.key") ?? false { return .Err("foo.key was copied") }
+    if ops_sha256("$source/hello.txt") != ops_sha256("$target/source/hello.txt") { return .Err("sha256 mismatch") }
+    if !(std.sys.Fs.exists("$source/hello.txt") ?? false) { return .Err("source removed too early") }
+    let target2 = "$root/target2"
+    std.sys.Fs.make_dir_all(target2)?
+    let plan2 = match plan_move_archive(launch, MovePlanStore { plans: [] }, source.clone(), target2.clone(), "none", true, true, now + 1) {
+        .Ok((p, _)) => p
+        .Err(problem) => return .Err(problem)
+    }
+    match apply_move_archive(launch, MovePlanStore { plans: [plan2.clone()] }, plan2.plan_token, true, now + 1) {
+        .Ok((out, _)) => {
+            if !out.ok || !out.source_retained_due_to_secrets || out.source_removed { return .Err("secret retention mismatch") }
+        }
+        .Err(problem) => return .Err(problem)
+    }
+    if !(std.sys.Fs.exists("$source/.env") ?? false) || !(std.sys.Fs.exists("$source/foo.key") ?? false) { return .Err("secrets were destroyed") }
+    if std.sys.Fs.exists("$source/hello.txt") ?? false { return .Err("copied source file still present") }
+    if !(std.sys.Fs.exists("$target2/source/hello.txt") ?? false) { return .Err("second copy missing") }
+    if std.sys.Fs.exists("$target2/source/.env") ?? false { return .Err("secret copied on remove_source") }
+    let audit = std.sys.Fs.read("$state_dir/audit.jsonl") ?? []
+    if audit.len() == 0 { return .Err("missing audit log") }
+    .Ok(())
+}
+
+test "plan_move_archive skips secrets, verifies sha256, and retains secrets on source removal" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("move-plain") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_plain_move(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-move-plain")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_plain_move(dir.path())? is .Ok(_)
+        }
+    }
+}
+
+fn check_zstd_move(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, Folder, std.sys.FsSys, std.sys.Env, Volume } fails { std.sys.IoError } {
+    if find_zstd_bin() is .None { return .Ok(()) }
+    let source = "$root/payload"
+    let target = "$root/archives"
+    std.sys.Fs.make_dir_all(source)?
+    std.sys.Fs.make_dir_all(target)?
+    std.sys.Fs.write("$source/notes.txt", std.bytes.of_str("archive-me"))?
+    std.sys.Fs.write("$source/.env", std.bytes.of_str("dummy-env"))?
+    let read = ReadRoots.new()
+    if ReadRoots.add(mut read, root) is .Err(problem) { return .Err(problem) }
+    let write = WriteRoots.new()
+    if WriteRoots.add(mut write, root) is .Err(problem) { return .Err(problem) }
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let launch = McpLaunch {
+        read,
+        write,
+        state_dir,
+        protect: [],
+        allow_delete: true,
+        allow_permanent_delete: false,
+        allow_snapshot_delete: false,
+    }
+    let now: u32 = 1_900_000_600
+    let plan = match plan_move_archive(launch, MovePlanStore { plans: [] }, source.clone(), target.clone(), "zstd", false, true, now) {
+        .Ok((p, _)) => p
+        .Err(problem) => return .Err(problem)
+    }
+    if !plan.destination_path.ends_with(".tar.zst") { return .Err("destination is not tar.zst") }
+    let out = match apply_move_archive(launch, MovePlanStore { plans: [plan.clone()] }, plan.plan_token, true, now) {
+        .Ok((v, _)) => v
+        .Err(problem) => return .Err(problem)
+    }
+    if !out.ok || !out.verified || out.archive_sha256 is .None { return .Err("zstd apply mismatch") }
+    if !(std.sys.Fs.exists(plan.destination_path) ?? false) { return .Err("archive missing") }
+    if !(std.sys.Fs.exists("${plan.destination_path}.sha256") ?? false) { return .Err("sidecar missing") }
+    let zstd = find_zstd_bin() ?? "zstd"
+    let tar_path = "$root/check.tar"
+    if run_tool(zstd, ["-d", "-f", "-q", plan.destination_path.clone(), "-o", tar_path.clone()]) != "" { return .Err("zstd decompress failed") }
+    let listing = run_tool_stdout(if std.os.target_os() == 1 { "/usr/bin/tar" } else { "tar" }, ["-tf", tar_path])
+    if !listing.contains("notes.txt") || listing.contains(".env") { return .Err("archive listing mismatch") }
+    .Ok(())
+}
+
+test "plan_move_archive zstd excludes secrets and returns archive_sha256" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("move-zstd") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_zstd_move(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-move-zstd")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_zstd_move(dir.path())? is .Ok(_)
+        }
+    }
+}
+
+test "volume_mount_point resolves macOS volume roots from subdirectories" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume } {
+        if std.os.target_os() != 1 { return }
+        if !(std.sys.Fs.exists("/Volumes/BotScratch/disk-saver") ?? false) { return }
+        assert volume_mount_point("/Volumes/BotScratch/disk-saver") == "/Volumes/BotScratch"
+        assert volume_mount_point("/Users") == "/"
+        assert volume_mount_point("/Volumes/BotScratch/disk-saver/does-not-exist-yet") == "/Volumes/BotScratch"
+    }
+}
+
+test "encryption plist parser and move catalog flags" {
+    let encrypted = "<plist><dict><key>FileVault</key><false/><key>Encryption</key><true/></dict></plist>"
+    assert encryption_from_diskutil_plist(encrypted) == .Some(true)
+    let plain = "<plist><dict><key>FileVault</key><false/><key>Encryption</key><false/></dict></plist>"
+    assert encryption_from_diskutil_plist(plain) == .Some(false)
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: true, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let catalog = build_mcp_catalog(launch)?
+    let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+    let _ = session.take_outbound()
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    let lines = std.bytes.Bytes.new()
+    for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())) }
+    let text = lines.into_str_lossy()
+    assert text.contains("plan_move_archive")
+    assert text.contains("apply_move_archive")
+    assert text.contains("disk_report")
+}
+
+fn disk_report_launch(root: str, state_dir: str) -> McpLaunch needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let read = ReadRoots.new()
+    let _ = ReadRoots.add(mut read, root)
+    McpLaunch {
+        read,
+        write: WriteRoots.new(),
+        state_dir: state_dir.clone(),
+        protect: [],
+        allow_delete: false,
+        allow_permanent_delete: false,
+        allow_snapshot_delete: false,
+    }
+}
+
+fn assemble_for_root(root: str, state_dir: str, threshold_gb: u64, now: u32, policy: Policy) -> DiskReport needs { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (d, scan_ms) = finish_scan_disk(root, now)
+    let scan_root = d.root.clone()
+    assemble_disk_report(
+        mut d,
+        scan_root,
+        0,
+        now,
+        false,
+        "full",
+        scan_ms,
+        threshold_gb,
+        10,
+        policy,
+        .Fake { snapshots: [], delete_fail: false },
+        state_dir,
+        now,
+    )
+}
+
+fn check_disk_report_threshold(root: str) -> Result<(), str> needs { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all("$root/child")?
+    std.sys.Fs.write("$root/child/a.bin", std.bytes.Bytes.zeroed(2048).into_vec())?
+    std.sys.Fs.make_dir_all(state_dir)?
+    let policy = default_policy()
+    let low = assemble_for_root(root, state_dir, 0, 1_900_000_700, policy)
+    if low.below_threshold { return .Err("threshold 0 should not be below") }
+    if low.threshold_gb != 0 { return .Err("threshold_gb 0") }
+    let high = assemble_for_root(root, state_dir, 1_000_000, 1_900_000_701, policy)
+    if !high.below_threshold { return .Err("huge threshold should be below") }
+    if high.threshold_gb != 1_000_000 { return .Err("threshold_gb huge") }
+    if high.threshold_bytes != gib_threshold_bytes(1_000_000) { return .Err("threshold_bytes") }
+    .Ok(())
+}
+
+test "disk_report below_threshold uses GiB and default 50" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert gib_threshold_bytes(50) == 50 * 1_073_741_824
+        assert DISK_REPORT_DEFAULT_THRESHOLD_GB == 50
+        assert !free_below_threshold(50 * 1_073_741_824, 50)
+        assert free_below_threshold(50 * 1_073_741_824 - 1, 50)
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("disk-report-thresh") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_disk_report_threshold(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-disk-report-thresh")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_disk_report_threshold(dir.path())? is .Ok(_)
+        }
+    }
+}
+
+fn check_disk_report_owners(root: str) -> Result<(), str> needs { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/alpha")?
+    std.sys.Fs.make_dir_all("$root/beta")?
+    std.sys.Fs.write("$root/alpha/big.bin", std.bytes.Bytes.zeroed(8000).into_vec())?
+    std.sys.Fs.write("$root/beta/small.bin", std.bytes.Bytes.zeroed(2000).into_vec())?
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let report = assemble_for_root(root, state_dir, 50, 1_900_000_710, default_policy())
+    if report.top_space_users.len() < 2 { return .Err("need two top users") }
+    if report.top_space_users[0].owner == "" { return .Err("owner empty") }
+    if report.top_space_users[0].name == "" { return .Err("name empty") }
+    if report.by_owner.len() < 1 { return .Err("by_owner empty") }
+    let saw_alpha = false
+    for u in report.top_space_users {
+        if u.name == "alpha" {
+            saw_alpha = true
+            if u.owner == "" { return .Err("alpha owner empty") }
+        }
+    }
+    if !saw_alpha { return .Err("missing alpha") }
+    if report.threshold_gb != 50 { return .Err("default threshold") }
+    .Ok(())
+}
+
+test "disk_report top users include owners and by_owner" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("disk-report-owners") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_disk_report_owners(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-disk-report-owners")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_disk_report_owners(dir.path())? is .Ok(_)
+        }
+    }
+}
+
+fn check_disk_report_changes(root: str) -> Result<(), str> needs { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/alpha")?
+    std.sys.Fs.write("$root/alpha/a.bin", std.bytes.Bytes.zeroed(4000).into_vec())?
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let first = assemble_for_root(root, state_dir, 50, 1_900_000_720, default_policy())
+    if first.changes_since_last_report.has_previous { return .Err("first report should have no previous") }
+    std.sys.Fs.write("$root/alpha/b.bin", std.bytes.Bytes.zeroed(6000).into_vec())?
+    let second = assemble_for_root(root, state_dir, 50, 1_900_000_721, default_policy())
+    if !second.changes_since_last_report.has_previous { return .Err("second report missing previous") }
+    if second.changes_since_last_report.previous_scanned_at_unix != .Some(1_900_000_720) { return .Err("previous timestamp") }
+    if second.changes_since_last_report.total_delta_bytes <= 0 { return .Err("delta not positive") }
+    if second.changes_since_last_report.owner_deltas.len() < 1 { return .Err("missing owner_deltas") }
+    .Ok(())
+}
+
+test "disk_report changes_since_last_report after a second call" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("disk-report-delta") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_disk_report_changes(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-disk-report-delta")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_disk_report_changes(dir.path())? is .Ok(_)
+        }
+    }
+}
+
+fn check_disk_report_policy(root: str) -> Result<(), str> needs { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/mine/node_modules/pkg")?
+    std.sys.Fs.write("$root/mine/package.json", std.bytes.of_str("{}"))?
+    std.sys.Fs.write("$root/mine/node_modules/pkg/y.bin", std.bytes.Bytes.zeroed(200_000).into_vec())?
+    std.sys.Fs.make_dir_all("$root/keep-bot/node_modules/pkg")?
+    std.sys.Fs.write("$root/keep-bot/package.json", std.bytes.of_str("{}"))?
+    std.sys.Fs.write("$root/keep-bot/node_modules/pkg/x.bin", std.bytes.Bytes.zeroed(200_000).into_vec())?
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let (probe, _) = finish_scan_disk(root, 1_900_000_730)
+    let scan_root = probe.root.clone()
+    let policy_json = "{\"protected_paths\":[\"$scan_root/keep-bot\"],\"other_bots\":[{\"name\":\"keep-bot\",\"path_prefix\":\"$scan_root/keep-bot\"}]}"
+    std.sys.Fs.write("$state_dir/policy.json", std.bytes.of_str(policy_json))?
+    let launch = disk_report_launch(root, state_dir)
+    let loaded = load_active_policy(launch)
+    let report = assemble_for_root(root, state_dir, 50, 1_900_000_731, loaded.policy)
+    for c in report.proposed_cleanups {
+        if c.path.contains("keep-bot") { return .Err("protected cleanup proposed") }
+        if c.owner == "" { return .Err("cleanup owner empty") }
+    }
+    let skipped_bot = false
+    for s in report.policy_skipped_items {
+        if s.path.contains("keep-bot") { skipped_bot = true }
+    }
+    if !skipped_bot { return .Err("keep-bot not policy-skipped") }
+    if report.policy_skipped_count < 1 { return .Err("policy_skipped_count") }
+    let proposed_mine = false
+    for c in report.proposed_cleanups {
+        if c.path.contains("mine") { proposed_mine = true }
+    }
+    if !proposed_mine { return .Err("mine cleanup missing") }
+    let summary = summarize_disk_report(report)
+    if !summary.contains("GiB") { return .Err("summary missing GiB") }
+    .Ok(())
+}
+
+fn fake_local_snapshot(id: str, kind: str, deletable: bool) -> LocalSnapshot {
+    LocalSnapshot { id: id.clone(), date: id.clone(), kind: kind.clone(), deletable }
+}
+
+test "Time Machine snapshot timestamps parse and filter against mtime and deletion time" {
+    assert parse_timemachine_snapshot_unix("com.apple.TimeMachine.2024-01-15-120000.local") == .Some(1_705_320_000)
+    assert parse_timemachine_snapshot_unix("com.apple.TimeMachine.not-a-date.local") is .None
+    assert timemachine_id_from_unix(1_705_320_000) == "com.apple.TimeMachine.2024-01-15-120000.local"
+    let earliest: u32 = 1_705_320_000
+    let deleted_at: u32 = 1_705_323_600
+    let snaps: Vec<LocalSnapshot> = [
+        fake_local_snapshot("com.apple.TimeMachine.2024-01-15-110000.local", "timemachine", true),
+        fake_local_snapshot("com.apple.TimeMachine.2024-01-15-120000.local", "timemachine", true),
+        fake_local_snapshot("com.apple.TimeMachine.2024-01-15-123000.local", "timemachine", true),
+        fake_local_snapshot("com.apple.TimeMachine.2024-01-15-140000.local", "timemachine", true),
+        fake_local_snapshot("com.apple.TimeMachine.unparseable.local", "timemachine", true),
+        fake_local_snapshot("com.apple.os.update-ABC", "os.update", false),
+    ]
+    let follow = build_snapshot_followup(snaps, ["com.apple.os.update"], earliest, deleted_at, true)
+    assert follow.excluded_protected_count >= 1
+    assert follow.one_at_a_time
+    assert follow.requires_allow_snapshot_delete
+    assert follow.hint.contains("one at a time")
+    assert follow.hint.contains("thinlocalsnapshots")
+    assert follow.hint.contains("--allow-snapshot-delete")
+    let saw_hold = false
+    let saw_unparsed = false
+    for name in follow.snapshots {
+        assert !name.contains("os.update")
+        if name.contains("2024-01-15-123000") { saw_hold = true }
+        if name.contains("unparseable") { saw_unparsed = true }
+        assert !name.contains("2024-01-15-110000")
+        assert !name.contains("2024-01-15-140000")
+        assert name != "com.apple.TimeMachine.2024-01-15-120000.local"
+    }
+    assert saw_hold
+    assert saw_unparsed
+}
+
+test "snapshot_followup never proposes com.apple.os.update snapshots" {
+    let snaps: Vec<LocalSnapshot> = [
+        fake_local_snapshot("com.apple.os.update-MSUPrepareUpdate", "os.update", false),
+        fake_local_snapshot("com.apple.os.update-XYZ", "os.update", false),
+        fake_local_snapshot("com.apple.TimeMachine.2024-06-01-010203.local", "timemachine", true),
+    ]
+    let follow = build_snapshot_followup(snaps, ["com.apple.os.update"], 1, 2_000_000_000, false)
+    for name in follow.snapshots {
+        assert !name.starts_with("com.apple.os.update")
+        assert !name.contains("os.update")
+    }
+    assert follow.snapshots.len() == 1
+    assert follow.excluded_protected_count == 2
+    assert follow.snapshots[0].starts_with("com.apple.TimeMachine.")
+}
+
+fn check_apply_snapshot_followup(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, Folder, std.sys.FsSys, std.sys.Env, std.tasks.Tasks, std.sys.Clock, Volume } fails { std.sys.IoError } {
+    std.sys.Fs.write("$root/gone.bin", std.bytes.Bytes.zeroed(2048).into_vec())?
+    let write = WriteRoots.new()
+    if WriteRoots.add(mut write, root) is .Err(problem) { return .Err(problem) }
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let launch_del = McpLaunch {
+        read: ReadRoots.new(),
+        write,
+        state_dir: state_dir.clone(),
+        protect: [],
+        allow_delete: true,
+        allow_permanent_delete: true,
+        allow_snapshot_delete: false,
+    }
+    let plan_now: u32 = 1_900_000_800
+    let (plan_res, _) = plan_cleanup(launch_del, PlanStore { plans: [] }, ScanCache {}, ["$root/gone.bin"], "delete", plan_now, .Real)
+    let (plan, store) = match plan_res {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    if plan.earliest_modified_unix == 0 { return .Err("missing earliest mtime") }
+    let plan_summary = summarize_plan(plan.clone())
+    if !plan_summary.contains("Time Machine") || !plan_summary.contains("com.apple.os.update") { return .Err("plan summary missing snapshot follow-up") }
+    let hold_id = timemachine_id_from_unix(plan.earliest_modified_unix + 30)
+    let before_id = timemachine_id_from_unix(if plan.earliest_modified_unix > 120 { plan.earliest_modified_unix - 120 } else { 1 })
+    let after_id = timemachine_id_from_unix(plan_now + 10_000)
+    let fake = TmutilBackend.Fake {
+        snapshots: [
+            fake_local_snapshot(before_id.clone(), "timemachine", true),
+            fake_local_snapshot(hold_id.clone(), "timemachine", true),
+            fake_local_snapshot(after_id.clone(), "timemachine", true),
+            fake_local_snapshot("com.apple.os.update-HOLD", "os.update", false),
+        ],
+        delete_fail: false,
+    }
+    match apply_cleanup(launch_del, move store, plan.plan_id, plan.confirm_phrase, true, plan_now + 60, fake) {
+        .Ok((out, _)) => {
+            if out.snapshot_followup is .None { return .Err("delete missing snapshot_followup") }
+            let follow = match out.snapshot_followup {
+                .Some(v) => v
+                .None => return .Err("delete missing snapshot_followup")
+            }
+            if !follow.hint.contains("one at a time") { return .Err("hint missing one-at-a-time") }
+            if follow.excluded_protected_count < 1 { return .Err("os.update not excluded") }
+            let saw_hold = false
+            for name in follow.snapshots {
+                if name.contains("os.update") { return .Err("os.update proposed") }
+                if name == hold_id { saw_hold = true }
+                if name == before_id { return .Err("snapshot before mtime proposed") }
+                if name == after_id { return .Err("snapshot after deletion proposed") }
+            }
+            if !saw_hold { return .Err("holding snapshot missing") }
+            let summary = summarize_apply_cleanup(out, false)
+            if !summary.contains("Snapshot follow-up") && !summary.contains("Time Machine") { return .Err("apply summary missing follow-up") }
+        }
+        .Err(problem) => return .Err(problem)
+    }
+    std.sys.Fs.write("$root/trash.bin", std.bytes.Bytes.zeroed(1024).into_vec())?
+    let write2 = WriteRoots.new()
+    if WriteRoots.add(mut write2, root) is .Err(problem) { return .Err(problem) }
+    let launch_trash = McpLaunch {
+        read: ReadRoots.new(),
+        write: write2,
+        state_dir: state_dir.clone(),
+        protect: [],
+        allow_delete: true,
+        allow_permanent_delete: false,
+        allow_snapshot_delete: false,
+    }
+    let (trash_plan_res, _) = plan_cleanup(launch_trash, PlanStore { plans: [] }, ScanCache {}, ["$root/trash.bin"], "trash", plan_now + 1, .Real)
+    let (trash_plan, trash_store) = match trash_plan_res {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    let trash_summary = summarize_plan(trash_plan.clone())
+    if trash_summary.contains("snapshot deletion") { return .Err("trash plan proposed snapshot deletion") }
+    match apply_cleanup(launch_trash, move trash_store, trash_plan.plan_id, trash_plan.confirm_phrase, false, plan_now + 2, .Fake { snapshots: [fake_local_snapshot(hold_id, "timemachine", true)], delete_fail: false }) {
+        .Ok((out, _)) => {
+            if out.snapshot_followup is .Some(_) { return .Err("trash apply proposed snapshot_followup") }
+            let summary = summarize_apply_cleanup(out, true)
+            if summary.contains("snapshot_followup") || summary.contains("allow-snapshot-delete") { return .Err("trash summary proposed snapshot deletion") }
+        }
+        .Err(problem) => return .Err(problem)
+    }
+    .Ok(())
+}
+
+test "apply_cleanup delete includes snapshot_followup; trash does not" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("snap-follow") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            match check_apply_snapshot_followup(root)? {
+                .Ok(()) => {}
+                .Err(_) => { assert false; return }
+            }
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-snap-follow")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            match check_apply_snapshot_followup(dir.path())? {
+                .Ok(()) => {}
+                .Err(_) => { assert false; return }
+            }
+        }
+    }
+}
+
+fn check_disk_report_snapshot_followup(root: str) -> Result<(), str> needs { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/child")?
+    std.sys.Fs.write("$root/child/a.bin", std.bytes.Bytes.zeroed(1024).into_vec())?
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let (d, scan_ms) = finish_scan_disk(root, 1_900_000_810)
+    let scan_root = d.root.clone()
+    let tm_id = "com.apple.TimeMachine.2026-12-01-010203.local"
+    let report = assemble_disk_report(
+        mut d,
+        scan_root,
+        0,
+        1_900_000_810,
+        false,
+        "full",
+        scan_ms,
+        50,
+        10,
+        default_policy(),
+        .Fake {
+            snapshots: [
+                fake_local_snapshot(tm_id, "timemachine", true),
+                fake_local_snapshot("com.apple.os.update-REPORT", "os.update", false),
+            ],
+            delete_fail: false,
+        },
+        state_dir,
+        1_900_000_810,
+    )
+    if report.snapshot_followup is .None { return .Err("disk_report missing snapshot_followup") }
+    let follow = match report.snapshot_followup {
+        .Some(v) => v
+        .None => return .Err("disk_report missing snapshot_followup")
+    }
+    for name in follow.snapshots {
+        if name.contains("os.update") { return .Err("os.update in disk_report followup") }
+    }
+    let listed = false
+    for name in report.df_vs_du.eligible_snapshots {
+        if name == tm_id { listed = true }
+        if name.contains("os.update") { return .Err("os.update in eligible_snapshots") }
+    }
+    if !listed { return .Err("eligible snapshot missing") }
+    let summary = summarize_disk_report(report)
+    if !summary.contains("snapshot follow-up") { return .Err("disk_report summary missing follow-up") }
+    if !summary.contains("--allow-snapshot-delete") { return .Err("disk_report summary missing gate") }
+    if summary.contains("os.update-REPORT") { return .Err("os.update listed in summary") }
+    .Ok(())
+}
+
+test "disk_report summary offers snapshot follow-up for eligible Time Machine snapshots" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("disk-report-snap") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            match check_disk_report_snapshot_followup(root)? {
+                .Ok(()) => {}
+                .Err(_) => { assert false; return }
+            }
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-disk-report-snap")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            match check_disk_report_snapshot_followup(dir.path())? {
+                .Ok(()) => {}
+                .Err(_) => { assert false; return }
+            }
+        }
+    }
+}
+
+test "snapshot deletion rejects batches, os.update, and missing --allow-snapshot-delete" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let launch_denied = McpLaunch {
+            read: ReadRoots.new(),
+            write: WriteRoots.new(),
+            state_dir: "/no-such-leech-snapshot-state",
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let tm_a = "com.apple.TimeMachine.2024-01-15-120000.local"
+        let tm_b = "com.apple.TimeMachine.2024-01-16-120000.local"
+        let (denied, _) = plan_cleanup(launch_denied, PlanStore { plans: [] }, ScanCache {}, [tm_a.clone()], "trash", 1_900_000_820, .Real)
+        match denied {
+            .Err(msg) => assert msg.contains("no valid") || msg.contains("allow-snapshot-delete")
+            .Ok((plan, _)) => {
+                let hit = false
+                for r in plan.rejected { if r.contains("allow-snapshot-delete") { hit = true } }
+                assert hit
+            }
+        }
+        match delete_local_snapshot(launch_denied, PlanStore { plans: [] }, "2024-01-15T12:00:00", "plan", "x", 1, .Fake { snapshots: [], delete_fail: false }) {
+            .Err(msg) => assert msg.contains("allow-snapshot-delete")
+            .Ok(_) => assert false
+        }
+        let launch_ok = McpLaunch {
+            read: ReadRoots.new(),
+            write: WriteRoots.new(),
+            state_dir: "/no-such-leech-snapshot-state",
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: true,
+        }
+        let (batch, _) = plan_cleanup(launch_ok, PlanStore { plans: [] }, ScanCache {}, [tm_a.clone(), tm_b.clone()], "trash", 1_900_000_821, .Fake { snapshots: [], delete_fail: false })
+        match batch {
+            .Err(msg) => assert msg.contains("only one snapshot")
+            .Ok(_) => assert false
+        }
+        let (upd, _) = plan_cleanup(launch_ok, PlanStore { plans: [] }, ScanCache {}, ["com.apple.os.update-ABC"], "trash", 1_900_000_822, .Real)
+        match upd {
+            .Err(msg) => assert msg.contains("no valid") || msg.contains("protected")
+            .Ok((plan, _)) => {
+                let hit = false
+                for r in plan.rejected { if r.contains("protected") || r.contains("os.update") { hit = true } }
+                assert hit || plan.items.is_empty()
+            }
+        }
+        match delete_local_snapshot(launch_ok, PlanStore { plans: [] }, "com.apple.os.update-ABC", "plan", "x", 1, .Fake { snapshots: [], delete_fail: false }) {
+            .Err(msg) => assert msg.contains("protected") || msg.contains("os.update")
+            .Ok(_) => assert false
+        }
+        let date_a = snapshot_date_for_test(tm_a.clone())
+        let plan_one = CleanupPlan {
+            plan_id: "plan-batch",
+            confirm_phrase: "MOVE 2 ITEMS TO TRASH",
+            expires_at_unix: 1_900_001_000,
+            items: [
+                PlanItem { path: tm_a.clone(), bytes: 0, modified_unix: 1, method: "snapshot", snapshot_date: .Some(date_a.clone()) },
+                PlanItem { path: tm_b.clone(), bytes: 0, modified_unix: 1, method: "snapshot", snapshot_date: .Some(snapshot_date_for_test(tm_b.clone())) },
+            ],
+        }
+        match delete_local_snapshot(
+            launch_ok,
+            PlanStore { plans: [StoredPlan { plan: plan_one, item_hash: "x" }] },
+            date_a,
+            "plan-batch",
+            "MOVE 2 ITEMS TO TRASH",
+            1_900_000_823,
+            .Fake { snapshots: [fake_local_snapshot(tm_a, "timemachine", true), fake_local_snapshot(tm_b, "timemachine", true)], delete_fail: false },
+        ) {
+            .Err(msg) => assert msg.contains("only one snapshot")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+fn snapshot_date_for_test(id: str) -> str {
+    parse_tmutil_listlocalsnapshots(id)[0].date.clone()
+}
+
+test "disk_report proposed_cleanups skip policy-protected paths" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("disk-report-policy") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_disk_report_policy(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-disk-report-policy")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_disk_report_policy(dir.path())? is .Ok(_)
+        }
+    }
+}

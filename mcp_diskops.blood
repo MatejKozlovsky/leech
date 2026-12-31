@@ -1,0 +1,209 @@
+/// Read-only df vs du explanation: statfs, scan totals, snapshots, purgeable space.
+namespace leech
+
+@derive(std.Json)
+pub struct LocalSnapshotBreakdown {
+    pub count: u64
+    pub names: Vec<str>
+    pub estimated_snapshot_held_bytes: u64
+}
+
+@derive(std.Json)
+pub struct DfDuHistoryRecord {
+    pub path: str
+    pub at_unix: u32
+    pub unaccounted_gap_bytes: u64
+    pub live_scanned_bytes: u64
+    pub purgeable_bytes: u64
+    pub snapshot_count: u64
+}
+
+@derive(std.Json)
+struct DfDuHistoryFile { records: Vec<DfDuHistoryRecord> = [] }
+
+@derive(std.Json)
+pub struct ExplainDiskUsage {
+    pub path: str
+    pub mount_point: str
+    pub df_total_bytes: u64
+    pub df_free_bytes: u64
+    pub df_used_bytes: u64
+    pub live_scanned_bytes: u64
+    pub purgeable_bytes: u64
+    pub unaccounted_gap_bytes: u64
+    pub system_or_other_bytes: u64
+    pub local_snapshots: LocalSnapshotBreakdown
+    pub snapshot_growth_alert: bool
+    pub alert_reason: str
+    pub from_cache: bool
+    pub scanned_at_unix: u32
+    pub mode_used: str
+}
+
+pub fn plist_u64_for_key(plist: str, key: str) -> Option<u64> {
+    let needle = "<key>$key</key>"
+    let at = plist.find(needle) ?? return .None
+    let rest = plist[at + needle.len()..plist.len()].clone()
+    let int_at = rest.find("<integer>") ?? return .None
+    let after = rest[int_at + 9..rest.len()].clone()
+    let end = after.find("</integer>") ?? return .None
+    let digits = after[0..end].trim()
+    try {
+        return .Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Overflow { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn purgeable_from_diskutil_plist(plist: str) -> u64 {
+    let important = plist_u64_for_key(plist, "VolumeAvailableCapacityForImportantUsage")
+    let available = plist_u64_for_key(plist, "VolumeAvailableCapacity")
+    if important is .Some(hi) && available is .Some(lo) {
+        if hi > lo { return hi - lo }
+        return 0
+    }
+    if plist_u64_for_key(plist, "Purgeable") is .Some(p) { return p }
+    if plist_u64_for_key(plist, "APFSPurgeable") is .Some(p) { return p }
+    if plist_u64_for_key(plist, "VolumePurgeableCapacity") is .Some(p) { return p }
+    0
+}
+
+pub fn df_du_gap(df_used: u64, live_scanned: u64, purgeable: u64) -> u64 {
+    let accounted = live_scanned.saturating_add(purgeable)
+    if df_used > accounted { df_used - accounted } else { 0 }
+}
+
+pub fn snapshot_growth_alert_from(
+    prev_gap: u64,
+    prev_live: u64,
+    gap: u64,
+    live: u64,
+    snapshot_count: u64,
+) -> (bool, str) {
+    if snapshot_count == 0 { return (false, "") }
+    let gap_grew = gap > prev_gap
+    if !gap_grew { return (false, "") }
+    let gap_delta = gap - prev_gap
+    let live_delta = if live > prev_live { live - prev_live } else { 0 }
+    if gap_delta > live_delta {
+        return (true, "unaccounted/snapshot-held space grew faster than live scanned files")
+    }
+    (false, "")
+}
+
+fn history_path(state_dir: str) -> str { "$state_dir/df-du-history.json" }
+
+fn load_df_du_history(state_dir: str) -> DfDuHistoryFile needs { std.sys.Fs } {
+    if state_dir == "" { return DfDuHistoryFile {} }
+    let raw = std.sys.Fs.read(history_path(state_dir)) catch { std.sys.IoError { .. } => return DfDuHistoryFile {} }
+    match try std.json.decode<DfDuHistoryFile>(std.text.from_utf8_lossy(raw)) {
+        .Ok(h) => h
+        .Err(_) => DfDuHistoryFile {}
+    }
+}
+
+fn save_df_du_history(state_dir: str, hist: DfDuHistoryFile) needs { std.sys.Fs } {
+    if state_dir == "" { return }
+    let _ = std.sys.Fs.make_dir_all(state_dir) catch { std.sys.IoError { .. } => return }
+    let _ = std.sys.Fs.write(history_path(state_dir), std.bytes.of_str(std.json.encode(hist))) catch { std.sys.IoError { .. } => () }
+}
+
+fn last_history_for(hist: DfDuHistoryFile, path: str) -> Option<DfDuHistoryRecord> {
+    let pick: Option<DfDuHistoryRecord> = .None
+    for r in hist.records {
+        if r.path == path { pick = .Some(r.clone()) }
+    }
+    pick
+}
+
+fn push_history(hist: DfDuHistoryFile, rec: DfDuHistoryRecord) -> DfDuHistoryFile {
+    let kept: Vec<DfDuHistoryRecord> = []
+    for r in hist.records { kept.push(r.clone()) }
+    kept.push(rec.clone())
+    if kept.len() > 64 {
+        let trimmed: Vec<DfDuHistoryRecord> = []
+        for i in (kept.len() - 64)..kept.len() { trimmed.push(kept[i].clone()) }
+        return DfDuHistoryFile { records: trimmed }
+    }
+    DfDuHistoryFile { records: kept }
+}
+
+pub fn diskutil_plist(mount: str) -> str needs { std.sys.Process } {
+    if std.os.target_os() != 1 { return "" }
+    let target = if mount == "" { "/" } else { mount.clone() }
+    let cmd = std.sys.command("/usr/sbin/diskutil")
+    std.sys.arg(mut cmd, "info")
+    std.sys.arg(mut cmd, "-plist")
+    std.sys.arg(mut cmd, target)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return "" }
+    if out.status is .Code { code: 0 } { return out.stdout }
+    ""
+}
+
+pub fn explain_disk_usage_from_parts(
+    path: str,
+    mount_point: str,
+    df_total: u64,
+    df_free: u64,
+    live_scanned: u64,
+    purgeable: u64,
+    snaps: Vec<LocalSnapshot>,
+    prev: Option<DfDuHistoryRecord>,
+    from_cache: bool,
+    scanned_at: u32,
+    mode_used: str,
+) -> ExplainDiskUsage {
+    let used = if df_total > df_free { df_total - df_free } else { 0 }
+    let gap = df_du_gap(used, live_scanned, purgeable)
+    let names: Vec<str> = []
+    for s in snaps { names.push(s.id.clone()) }
+    let held = if names.len() > 0 { gap } else { 0 }
+    let other = if names.len() > 0 { 0 } else { gap }
+    let alert = false
+    let reason = ""
+    if prev is .Some(p) {
+        let (flag, why) = snapshot_growth_alert_from(p.unaccounted_gap_bytes, p.live_scanned_bytes, gap, live_scanned, names.len())
+        alert = flag
+        reason = why
+    }
+    ExplainDiskUsage {
+        path: path.clone(),
+        mount_point: mount_point.clone(),
+        df_total_bytes: df_total,
+        df_free_bytes: df_free,
+        df_used_bytes: used,
+        live_scanned_bytes: live_scanned,
+        purgeable_bytes: purgeable,
+        unaccounted_gap_bytes: gap,
+        system_or_other_bytes: other,
+        local_snapshots: LocalSnapshotBreakdown { count: names.len(), names, estimated_snapshot_held_bytes: held },
+        snapshot_growth_alert: alert,
+        alert_reason: reason,
+        from_cache,
+        scanned_at_unix: scanned_at,
+        mode_used: mode_used.clone(),
+    }
+}
+
+pub fn persist_df_du_history(state_dir: str, report: ExplainDiskUsage, now: u32) needs { std.sys.Fs } {
+    let hist = load_df_du_history(state_dir)
+    let rec = DfDuHistoryRecord {
+        path: report.path.clone(),
+        at_unix: now,
+        unaccounted_gap_bytes: report.unaccounted_gap_bytes,
+        live_scanned_bytes: report.live_scanned_bytes,
+        purgeable_bytes: report.purgeable_bytes,
+        snapshot_count: report.local_snapshots.count,
+    }
+    save_df_du_history(state_dir, push_history(hist, rec))
+}
+
+pub fn previous_df_du_record(state_dir: str, path: str) -> Option<DfDuHistoryRecord> needs { std.sys.Fs } {
+    last_history_for(load_df_du_history(state_dir), path)
+}
+
+pub fn summarize_explain_disk_usage(r: ExplainDiskUsage) -> str {
+    let alert = if r.snapshot_growth_alert { "; snapshot growth alert" } else { "" }
+    "df used ${size_text(r.df_used_bytes)} vs live scan ${size_text(r.live_scanned_bytes)}; purgeable ${size_text(r.purgeable_bytes)}; gap ${size_text(r.unaccounted_gap_bytes)}; ${r.local_snapshots.count} local snapshots$alert"
+}

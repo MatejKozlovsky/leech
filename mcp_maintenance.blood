@@ -124,6 +124,202 @@ fn snapshot_date_from_id(id: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
+pub const SNAPSHOT_FOLLOWUP_HINT: str = "APFS space from permanent deletes is only freed after deleting the holding local Time Machine snapshots one at a time (never thinlocalsnapshots). Snapshot deletion is gated behind --allow-snapshot-delete and the plan/confirm flow, one snapshot per apply. com.apple.os.update snapshots are never proposed."
+
+@derive(std.Json)
+pub struct SnapshotFollowup {
+    pub snapshots: Vec<str>
+    pub excluded_protected_count: u64
+    pub hint: str
+    pub one_at_a_time: bool = true
+    pub requires_allow_snapshot_delete: bool = true
+}
+
+fn parse_u64_opt(text: str) -> Option<u64> {
+    try {
+        return .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Overflow { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+fn is_leap_year(y: u64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn month_len(y: u64, m: u64) -> u64 {
+    if m == 1 || m == 3 || m == 5 || m == 7 || m == 8 || m == 10 || m == 12 { return 31 }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    if m == 2 { return if is_leap_year(y) { 29 } else { 28 } }
+    0
+}
+
+fn unix_from_ymdhms(y: u64, mo: u64, d: u64, h: u64, mi: u64, s: u64) -> Option<u32> {
+    if y < 1970 || mo < 1 || mo > 12 { return .None }
+    let dim = month_len(y, mo)
+    if d < 1 || d > dim || h > 23 || mi > 59 || s > 59 { return .None }
+    let days: u64 = 0
+    for year in 1970..y { days += if is_leap_year(year) { 366 } else { 365 } }
+    for month in 1..mo { days += month_len(y, month) }
+    days += d - 1
+    let secs = days * 86400 + h * 3600 + mi * 60 + s
+    if secs > 4_294_967_295 { return .None }
+    .Some(secs.to_u32())
+}
+
+fn civil_from_unix(ts: u32) -> (u64, u64, u64, u64, u64, u64) {
+    let rem = ts.to_u64()
+    let days0 = rem / 86400
+    let sod = rem % 86400
+    let h = sod / 3600
+    let mi = (sod % 3600) / 60
+    let s = sod % 60
+    let y: u64 = 1970
+    let left = days0
+    loop {
+        let year_days = if is_leap_year(y) { 366 } else { 365 }
+        if left < year_days { break }
+        left -= year_days
+        y += 1
+    }
+    let mo: u64 = 1
+    loop {
+        let ml = month_len(y, mo)
+        if ml == 0 || left < ml { break }
+        left -= ml
+        mo += 1
+        if mo > 12 { break }
+    }
+    (y, mo, left + 1, h, mi, s)
+}
+
+fn pad2(n: u64) -> str {
+    if n < 10 { return "0$n" }
+    "$n"
+}
+
+fn pad4(n: u64) -> str {
+    if n < 10 { return "000$n" }
+    if n < 100 { return "00$n" }
+    if n < 1000 { return "0$n" }
+    "$n"
+}
+
+pub fn timemachine_id_from_unix(ts: u32) -> str {
+    let (y, mo, d, h, mi, s) = civil_from_unix(ts)
+    "com.apple.TimeMachine.${pad4(y)}-${pad2(mo)}-${pad2(d)}-${pad2(h)}${pad2(mi)}${pad2(s)}.local"
+}
+
+pub fn parse_timemachine_snapshot_unix(id: str) -> Option<u32> {
+    if classify_snapshot_id(id) != .TimeMachine { return .None }
+    if !id.starts_with("com.apple.TimeMachine.") { return .None }
+    let tail_full = id["com.apple.TimeMachine.".len()..id.len()].clone()
+    let tail = if tail_full.ends_with(".local") && tail_full.len() > 6 { tail_full[0..tail_full.len() - 6].clone() } else { tail_full }
+    let parts = tail.split("-")
+    if parts.len() < 4 { return .None }
+    let y = parse_u64_opt(parts[0]) ?? return .None
+    let mo = parse_u64_opt(parts[1]) ?? return .None
+    let d = parse_u64_opt(parts[2]) ?? return .None
+    let hms = parts[3]
+    if hms.len() < 6 { return .None }
+    let h = parse_u64_opt(hms[0..2]) ?? return .None
+    let mi = parse_u64_opt(hms[2..4]) ?? return .None
+    let s = parse_u64_opt(hms[4..6]) ?? return .None
+    unix_from_ymdhms(y, mo, d, h, mi, s)
+}
+
+fn snapshot_name_is_protected(id: str, prefixes: Vec<str>) -> bool {
+    if id.starts_with("com.apple.os.update") { return true }
+    snapshot_is_protected(id, prefixes)
+}
+
+pub fn build_snapshot_followup(
+    snaps: Vec<LocalSnapshot>,
+    prefixes: Vec<str>,
+    earliest_mtime: u32,
+    deletion_unix: u32,
+    filter_by_time: bool,
+) -> SnapshotFollowup {
+    let names: Vec<str> = []
+    let excluded: u64 = 0
+    for s in snaps {
+        if snapshot_name_is_protected(s.id, prefixes.clone()) {
+            excluded += 1
+            continue
+        }
+        if classify_snapshot_id(s.id) != .TimeMachine { continue }
+        if filter_by_time {
+            match parse_timemachine_snapshot_unix(s.id) {
+                .Some(ts) => {
+                    if ts > earliest_mtime && ts <= deletion_unix { names.push(s.id.clone()) }
+                }
+                .None => names.push(s.id.clone())
+            }
+        } else {
+            names.push(s.id.clone())
+        }
+    }
+    SnapshotFollowup {
+        snapshots: names,
+        excluded_protected_count: excluded,
+        hint: SNAPSHOT_FOLLOWUP_HINT,
+        one_at_a_time: true,
+        requires_allow_snapshot_delete: true,
+    }
+}
+
+fn item_followup_mtime(it: PlanItem) -> u32 needs { std.os.Libc } {
+    let planned = it.modified_unix
+    match path_identity(it.path.clone()) {
+        .Ok(id) => if id.modified_unix < planned { id.modified_unix } else { planned }
+        .Err(_) => planned
+    }
+}
+
+pub fn earliest_deleted_mtime(items: Vec<PlanItem>, fallback: u32) -> u32 needs { std.os.Libc } {
+    let earliest = fallback
+    let found = false
+    for it in items {
+        if it.method == "snapshot" { continue }
+        let m = item_followup_mtime(it)
+        if !found || m < earliest {
+            earliest = m
+            found = true
+        }
+    }
+    if found { earliest } else { fallback }
+}
+
+fn snapshot_item_count(items: Vec<PlanItem>) -> u64 {
+    let n: u64 = 0
+    for it in items {
+        if it.method == "snapshot" { n += 1 }
+    }
+    n
+}
+
+fn plan_has_permanent_delete(items: Vec<PlanItem>) -> bool {
+    for it in items {
+        if it.method == "delete" { return true }
+    }
+    false
+}
+
+fn followup_snapshot_volume(items: Vec<PlanItem>) -> str needs { Volume, std.sys.Fs } {
+    for it in items {
+        if it.method == "delete" && it.path != "" {
+            let mount = volume_mount_point(it.path.clone())
+            if mount != "" { return mount }
+        }
+    }
+    if !items.is_empty() && items[0].path != "" {
+        let mount = volume_mount_point(items[0].path.clone())
+        if mount != "" { return mount }
+    }
+    "/"
+}
+
 pub fn tmutil_delete_one(date: str) -> Result<(), str> needs { std.sys.Process } {
     if std.os.target_os() != 1 { return .Err("local snapshots are macOS-only") }
     if date.contains("os.update") { return .Err("refusing non-TimeMachine snapshot") }
@@ -197,7 +393,8 @@ pub fn disk_status(
 ) -> Result<DiskStatus, str> needs { Volume, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
     let requested = disk_status_requested(path)
     let stat_target = disk_status_stat_target(read, requested.clone())?
-    let (mount_point, volume_label) = volume_mount_info(stat_target.clone())
+    let mount_point = volume_mount_point(stat_target.clone())
+    let (_, volume_label) = volume_mount_info(stat_target.clone())
     let space = space_of(stat_target.clone())
     let used = if space.total > space.free { space.total - space.free } else { 0 }
     let pct_raw = if space.total > 0 { (used.to_f64() / space.total.to_f64()) * 100.0 } else { 0.0 }
@@ -241,17 +438,28 @@ pub struct ReclaimEstimate {
     pub scanned_at_unix: u32
     pub from_cache: bool
     pub rows: Vec<ReclaimRow>
+    pub policy_skipped: Vec<PolicySkip> = []
 }
 
-pub fn reclaim_estimate(mut disk: Disk, acquired: AcquiredScan, tm: TmutilBackend, limit: u64) -> ReclaimEstimate needs { std.sys.Process } {
+pub fn reclaim_estimate(mut disk: Disk, acquired: AcquiredScan, tm: TmutilBackend, limit: u64) -> ReclaimEstimate needs { std.sys.Process, std.sys.Env } {
+    reclaim_estimate_with_policy(mut disk, acquired, tm, limit, default_policy())
+}
+
+pub fn reclaim_estimate_with_policy(mut disk: Disk, acquired: AcquiredScan, tm: TmutilBackend, limit: u64, policy: Policy) -> ReclaimEstimate needs { std.sys.Process, std.sys.Env } {
     let f = Filters { size: 0, age: 0, categories: 0, query: "", trees: false }
     let cleanup = cleanup_candidates(mut disk, f, false)
-    let rows = reclaim_rows(cleanup, tm, acquired.resolved_path, limit)
+    let (filtered, cleanup_skipped) = filter_cleanup_by_policy(cleanup, policy)
+    let rows = reclaim_rows(filtered, tm, acquired.resolved_path, limit)
+    let (kept, reclaim_skipped) = filter_reclaim_by_policy(rows, policy)
+    let skipped: Vec<PolicySkip> = []
+    for s in cleanup_skipped { skipped.push(s.clone()) }
+    for s in reclaim_skipped { skipped.push(s.clone()) }
     ReclaimEstimate {
         path: acquired.resolved_path.clone(),
         scanned_at_unix: acquired.scanned_at_unix,
         from_cache: acquired.from_cache,
-        rows,
+        rows: kept,
+        policy_skipped: skipped,
     }
 }
 
@@ -308,6 +516,8 @@ pub struct PlanItem {
     pub is_directory: bool = false
     pub method: str
     pub snapshot_date: Option<str>
+    pub requires_git_bundle: bool = false
+    pub backup_bundle_path: str = ""
 }
 
 priv struct PlanPathMeta {
@@ -334,6 +544,8 @@ pub struct PlanCleanupResult {
     pub items_digest: str
     pub items: Vec<PlanItem>
     pub rejected: Vec<str>
+    pub earliest_modified_unix: u32 = 0
+    pub method: str = "trash"
 }
 
 pub struct PlanStore { pub plans: Vec<StoredPlan> }
@@ -364,6 +576,10 @@ pub fn plan_cleanup(
     let rejected: Vec<str> = []
     for raw in items {
         if raw.starts_with("com.apple.") {
+            if snapshot_is_protected(raw, load_active_policy(launch).policy.protected_snapshot_prefixes) {
+                rejected.push("$raw: protected snapshot prefix")
+                continue
+            }
             if classify_snapshot_id(raw) != .TimeMachine { rejected.push("$raw: snapshot class not deletable"); continue }
             if !launch.allow_snapshot_delete { rejected.push("$raw: --allow-snapshot-delete required"); continue }
             accepted.push(PlanItem { path: raw.clone(), bytes: 0, modified_unix: now, method: "snapshot", snapshot_date: .Some(snapshot_date_from_id(raw)) })
@@ -371,6 +587,7 @@ pub fn plan_cleanup(
         }
         if !launch.write.allows(raw) { rejected.push("$raw: outside write roots"); continue }
         if path_protected(raw, launch.protect) { rejected.push("$raw: protected path"); continue }
+        if policy_block_reason(raw, load_active_policy(launch).policy) is .Some(why) { rejected.push("$raw: $why"); continue }
         if !(std.sys.Fs.exists(raw) ?? false) { rejected.push("$raw: missing"); continue }
         if git_dirty(raw) { rejected.push("$raw: git worktree has local changes"); continue }
         let (meta, cache_next) = plan_item_meta(move cache_work, raw.clone(), now, launch)
@@ -379,6 +596,8 @@ pub fn plan_cleanup(
             .Ok(v) => v
             .Err(problem) => { rejected.push("$raw: $problem"); continue }
         }
+        let git_checkout = path_is_git_checkout(raw)
+        let bundle_path = if git_checkout { planned_git_bundle_path(launch.state_dir, raw.clone(), now, accepted.len()) } else { "" }
         accepted.push(PlanItem {
             path: raw.clone(),
             bytes: plan_meta.bytes,
@@ -388,9 +607,16 @@ pub fn plan_cleanup(
             is_directory: plan_meta.is_directory,
             method: method.clone(),
             snapshot_date: .None,
+            requires_git_bundle: git_checkout,
+            backup_bundle_path: bundle_path,
         })
     }
     if accepted.is_empty() { return (.Err("no valid plan items"), cache_work) }
+    let snap_n = snapshot_item_count(accepted.clone())
+    if snap_n > 1 || (snap_n == 1 && accepted.len() > 1) {
+        return (.Err("only one snapshot per apply"), cache_work)
+    }
+    let earliest = earliest_deleted_mtime(accepted.clone(), now)
     let plan_id = "plan-${now}-${plan_items_hash(accepted).len()}"
     let phrase = cleanup_confirm_phrase(method, accepted.len())
     let ttl = launch.plan_ttl_secs
@@ -399,7 +625,7 @@ pub fn plan_cleanup(
     let plans = store.plans
     plans.push(StoredPlan { plan: plan.clone(), item_hash: digest.clone() })
     (
-        .Ok((PlanCleanupResult { plan_id, confirm_phrase: phrase, expires_at_unix: plan.expires_at_unix, items_digest: digest, items: plan.items, rejected }, PlanStore { plans })),
+        .Ok((PlanCleanupResult { plan_id, confirm_phrase: phrase, expires_at_unix: plan.expires_at_unix, items_digest: digest, items: plan.items, rejected, earliest_modified_unix: earliest, method: method.clone() }, PlanStore { plans })),
         cache_work,
     )
 }
@@ -544,6 +770,9 @@ pub struct ApplyCleanupResult {
     pub free_before: u64
     pub free_after: u64
     pub items: Vec<ApplyItemResult>
+    pub backup_bundle_paths: Vec<str> = []
+    pub snapshot_followup: Option<SnapshotFollowup> = .None
+    pub earliest_modified_unix: u32 = 0
 }
 
 pub fn apply_cleanup(
@@ -560,12 +789,22 @@ pub fn apply_cleanup(
     if now > stored.plan.expires_at_unix { return .Err(PLAN_EXPIRED_MSG) }
     if confirm != stored.plan.confirm_phrase { return .Err("confirm phrase mismatch") }
     if permanent && !launch.allow_permanent_delete { return .Err("permanent delete not enabled") }
+    let earliest_mtime = earliest_deleted_mtime(stored.plan.items.clone(), now)
     let free_before = space_of("/").free
     let moved: u64 = 0
     let results: Vec<ApplyItemResult> = []
+    let bundles: Vec<str> = []
     for it in stored.plan.items {
         if it.method == "snapshot" {
             results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: "snapshot deletes use delete_local_snapshot", bytes: 0 })
+            continue
+        }
+        if policy_block_reason(it.path, load_active_policy(launch).policy) is .Some(why) {
+            results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: why, bytes: it.bytes })
+            match append_audit(launch.state_dir, now, it.path.clone(), it.bytes, 0, false) catch { std.sys.IoError { .. } => .Err("audit io") } {
+                .Ok(()) => {}
+                .Err(_) => {}
+            }
             continue
         }
         if !item_unchanged(it, now) {
@@ -575,6 +814,19 @@ pub fn apply_cleanup(
                 .Err(_) => {}
             }
             continue
+        }
+        if it.requires_git_bundle {
+            match create_git_head_bundle(it.path.clone(), it.backup_bundle_path.clone()) {
+                .Ok(()) => bundles.push(it.backup_bundle_path.clone())
+                .Err(problem) => {
+                    results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: problem, bytes: it.bytes })
+                    match append_audit(launch.state_dir, now, it.path.clone(), it.bytes, 0, false) catch { std.sys.IoError { .. } => .Err("audit io") } {
+                        .Ok(()) => {}
+                        .Err(_) => {}
+                    }
+                    continue
+                }
+            }
         }
         let ok = apply_plan_item(it, permanent, tm)
         if ok { moved += it.bytes }
@@ -587,7 +839,14 @@ pub fn apply_cleanup(
     let plans = remove_plan_at(store.plans, idx)
     let free_after = space_of("/").free
     let freed = if free_after > free_before { free_after - free_before } else { 0 }
-    return .Ok((ApplyCleanupResult { plan_id: plan_id.clone(), moved_bytes: moved, freed_bytes: freed, free_before, free_after, items: results }, PlanStore { plans }))
+    let followup: Option<SnapshotFollowup> = .None
+    if permanent || plan_has_permanent_delete(stored.plan.items.clone()) {
+        let prefixes = load_active_policy(launch).policy.protected_snapshot_prefixes
+        let snap_vol = followup_snapshot_volume(stored.plan.items.clone())
+        let snaps = tmutil_list_backend(tm, snap_vol)
+        followup = .Some(build_snapshot_followup(snaps, prefixes, earliest_mtime, now, true))
+    }
+    return .Ok((ApplyCleanupResult { plan_id: plan_id.clone(), moved_bytes: moved, freed_bytes: freed, free_before, free_after, items: results, backup_bundle_paths: bundles, snapshot_followup: followup, earliest_modified_unix: earliest_mtime }, PlanStore { plans }))
 }
 
 fn remove_plan_at(plans: Vec<StoredPlan>, skip: u64) -> Vec<StoredPlan> {
@@ -631,14 +890,18 @@ pub fn delete_local_snapshot(
     confirm: str,
     now: u32,
     tm: TmutilBackend,
-) -> Result<(DeleteSnapshotResult, PlanStore), str> needs { Volume, std.sys.Fs, std.sys.Process } {
+) -> Result<(DeleteSnapshotResult, PlanStore), str> needs { Volume, std.sys.Fs, std.sys.Process, std.sys.Env } {
     if !launch.allow_snapshot_delete { return .Err("snapshot delete not enabled; start with --allow-snapshot-delete") }
     if !launch.allow_delete { return .Err("delete tools are disabled; start with --allow-delete") }
-    if date.contains("os.update") { return .Err("refusing os.update snapshot") }
+    let prefixes = load_active_policy(launch).policy.protected_snapshot_prefixes
+    if date.contains("os.update") || snapshot_is_protected(date, prefixes.clone()) {
+        return .Err("refusing protected snapshot")
+    }
     let idx = find_plan(store, plan_id) ?? return .Err("unknown plan_id")
     let stored = store.plans[idx].clone()
     if now > stored.plan.expires_at_unix { return .Err(PLAN_EXPIRED_MSG) }
     if confirm != stored.plan.confirm_phrase { return .Err("confirm phrase mismatch") }
+    if snapshot_item_count(stored.plan.items.clone()) > 1 { return .Err("only one snapshot per apply") }
     let snapshot_item: Option<PlanItem> = .None
     for it in stored.plan.items {
         if it.method != "snapshot" { continue }
@@ -646,6 +909,7 @@ pub fn delete_local_snapshot(
         if it.path.contains(date) && snapshot_item is .None { snapshot_item = .Some(it.clone()) }
     }
     let item = snapshot_item ?? return .Err("plan does not include snapshot date $date")
+    if snapshot_is_protected(item.path, prefixes) { return .Err("refusing protected snapshot") }
     if classify_snapshot_id(item.path) != .TimeMachine { return .Err("only com.apple.TimeMachine.* snapshots are deletable") }
     let listed = tmutil_list_backend(tm, "/")
     let found_in_tmutil = false
@@ -729,7 +993,14 @@ pub fn summarize_scan(report: DiskScanSummary, envelope: ScanEnvelope) -> str {
 }
 
 pub fn summarize_changes(report: ChangesReport) -> str {
-    "Change since ${report.baseline_scanned_at_unix}: ${size_text(report.total_delta.unsigned_abs())} delta across ${report.folders.len()} folders"
+    let summary = "Change since ${report.baseline_scanned_at_unix}: ${size_text(report.total_delta.unsigned_abs())} delta across ${report.folders.len()} folders"
+    let show = std.num.min(report.owner_deltas.len(), 3)
+    for i in 0..show {
+        let d = report.owner_deltas[i]
+        let sign = if d.delta_bytes < 0 { "-" } else { "+" }
+        summary.push(", ${d.owner} $sign${size_text(d.delta_bytes.unsigned_abs())}")
+    }
+    summary
 }
 
 pub fn summarize_plan(plan: PlanCleanupResult) -> str {
@@ -743,6 +1014,14 @@ pub fn summarize_plan(plan: PlanCleanupResult) -> str {
         summary.push(" (${plan.rejected.len()} rejected)")
     }
     summary.push("\nConfirm: \"${plan.confirm_phrase}\" within 10 minutes")
+    for it in plan.items {
+        if it.requires_git_bundle {
+            summary.push("\nGit bundle backup: ${it.backup_bundle_path}")
+        }
+    }
+    if plan.method == "delete" || plan_has_permanent_delete(plan.items.clone()) {
+        summary.push("\nAfter permanent deletion on macOS, local Time Machine snapshots (excluding com.apple.os.update) may still hold the freed blocks. Delete those snapshots one at a time via gated snapshot deletion (--allow-snapshot-delete, plan/confirm, one snapshot per apply).")
+    }
     summary
 }
 
@@ -790,8 +1069,28 @@ pub fn summarize_disk_status(st: DiskStatus) -> str {
 }
 
 pub fn summarize_apply_cleanup(out: ApplyCleanupResult, used_trash: bool) -> str {
+    let bundle_note = if out.backup_bundle_paths.is_empty() { "" } else { "; ${out.backup_bundle_paths.len()} git bundle backup(s)" }
     if used_trash {
-        return "Applied plan ${out.plan_id}: moved ${size_text(out.moved_bytes)} to Trash (space is freed after emptying Trash)"
+        return "Applied plan ${out.plan_id}: moved ${size_text(out.moved_bytes)} to Trash (space is freed after emptying Trash)$bundle_note"
     }
-    "Applied plan ${out.plan_id}: freed ${size_text(out.freed_bytes)}"
+    let summary = "Applied plan ${out.plan_id}: freed ${size_text(out.freed_bytes)}$bundle_note"
+    if out.snapshot_followup is .Some(follow) {
+        summary.push(". Snapshot follow-up: ${follow.snapshots.len()} local Time Machine snapshot(s) may still hold deleted blocks")
+        if follow.excluded_protected_count > 0 {
+            summary.push(" (${follow.excluded_protected_count} protected snapshot(s) excluded)")
+        }
+        if !follow.snapshots.is_empty() {
+            summary.push(": ")
+            let first = true
+            for name in follow.snapshots {
+                if !first { summary.push(", ") }
+                summary.push(name)
+                first = false
+            }
+        }
+        summary.push(". ${follow.hint}")
+    } else if std.os.target_os() == 1 {
+        summary.push(". On macOS, local Time Machine snapshots may still hold deleted blocks; delete them one at a time behind --allow-snapshot-delete")
+    }
+    summary
 }
