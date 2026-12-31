@@ -77,7 +77,7 @@ pub fn drive_session(
     mut session: mcp.Session,
     mut state: McpState,
     body: str,
-) -> Result<Vec<str>, str> needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+) -> Result<Vec<str>, str> needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
     let now = seconds_now()
     state.plans = prune_expired_plans(state.plans, now)
     let out: Vec<str> = []
@@ -91,7 +91,7 @@ pub fn drive_session(
     return .Ok(out)
 }
 
-pub fn McpHttpServer.handle_post(move server: McpHttpServer, body: str) -> (Result<str, str>, McpHttpServer) needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+pub fn McpHttpServer.handle_post(move server: McpHttpServer, body: str) -> (Result<str, str>, McpHttpServer) needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
     let token = server.token.clone()
     let mut_session = server.session
     let mut_state = server.state
@@ -106,7 +106,7 @@ pub fn McpHttpServer.handle_post(move server: McpHttpServer, body: str) -> (Resu
     }
 }
 
-pub fn run_mcp_http(move launch: McpLaunch, move token: str) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.FsSys, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { mcp.Error } {
+pub fn run_mcp_http(move launch: McpLaunch, move token: str) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.FsSys, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.mem.Arena, FseventsNative } fails { mcp.Error } {
     let bind = launch.http_bind ?? return 1
     let (addr, port) = match parse_http_bind(bind) {
         .Ok(v) => v
@@ -130,7 +130,7 @@ pub fn run_mcp_http(move launch: McpLaunch, move token: str) -> u8 needs { std.o
     return 0
 }
 
-fn handle_http_connection(client: std.os.Fd, move server: McpHttpServer) -> McpHttpServer needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+fn handle_http_connection(client: std.os.Fd, move server: McpHttpServer) -> McpHttpServer needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
     let raw = match read_http_request(client) {
         .Ok(v) => v
         .Err(_) => return server

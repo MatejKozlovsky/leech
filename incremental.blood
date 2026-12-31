@@ -1,0 +1,273 @@
+/// Differential disk scans via macOS FSEvents (full scan elsewhere).
+namespace leech
+
+pub const DEFAULT_INCREMENTAL_MAX_AGE_DAYS: u64 = 7
+
+@derive(Eq)
+pub enum ScanMode { Auto, Incremental, Full }
+
+pub fn parse_scan_mode(text: Option<str>) -> ScanMode {
+    match text ?? "auto" {
+        "incremental" => .Incremental
+        "full" => .Full
+        _ => .Auto,
+    }
+}
+
+@derive(std.Json)
+pub struct ScanDiagnostics {
+    pub mode_used: str = "full"
+    pub changed_dirs: Vec<str> = []
+    pub rescanned_bytes: u64 = 0
+    pub fallback_reason: Option<str> = .None
+    pub fsevents_last_id: Option<u64> = .None
+    pub verify_drift_bytes: Option<i64> = .None
+}
+
+pub struct IncrementalConfig {
+    pub mode: ScanMode
+    pub state_dir: str
+    pub max_age_days: u64
+    pub verify: bool
+    pub backend: FseventsBackend
+}
+
+pub struct IncrementalBaseline {
+    pub disk: Disk
+    pub fsevents_last_id: Option<u64>
+    pub fsevents_uuid: Option<str>
+    pub fsevents_persistent: Option<bool>
+    pub scanned_at_unix: u32
+}
+
+pub fn finish_scan_configured(
+    root: str,
+    now: u32,
+    cfg: IncrementalConfig,
+    prior: Option<IncrementalBaseline>,
+) -> (Disk, u64, ScanDiagnostics) needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.mem.Arena, FseventsNative } {
+    let scan_root = real_root(root)
+    let on_macos = std.os.target_os() == 1
+    let fake_fsevents = cfg.backend is .Fake { .. }
+    let can_incremental = on_macos || fake_fsevents
+    match cfg.mode {
+        .Full => {
+            let (disk, ms) = finish_scan_disk(scan_root, now)
+            return (disk, ms, ScanDiagnostics { mode_used: "full", ..ScanDiagnostics {} })
+        }
+        .Incremental if !can_incremental => {
+            let (disk, ms) = finish_scan_disk(scan_root, now)
+            return (disk, ms, ScanDiagnostics { mode_used: "full", fallback_reason: .Some("IncrementalScanUnsupportedPlatform"), ..ScanDiagnostics {} })
+        }
+        .Auto if !can_incremental => {
+            let (disk, ms) = finish_scan_disk(scan_root, now)
+            return (disk, ms, ScanDiagnostics { mode_used: "full", ..ScanDiagnostics {} })
+        }
+        .Auto | .Incremental => match try_incremental(scan_root, now, cfg, prior) {
+            .Ok(res) => res
+            .Err(reason) => {
+                let (disk, ms) = finish_scan_disk(scan_root, now)
+                (disk, ms, ScanDiagnostics { mode_used: "full", fallback_reason: .Some(reason), ..ScanDiagnostics {} })
+            }
+        }
+    }
+}
+
+fn try_incremental(
+    scan_root: str,
+    now: u32,
+    cfg: IncrementalConfig,
+    prior: Option<IncrementalBaseline>,
+) -> Result<(Disk, u64, ScanDiagnostics), str> needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.mem.Arena, FseventsNative } {
+    let bundle = match prior {
+        .Some(p) => IncrementalBundle {
+            snap: SnapshotRecord {
+                root: p.disk.root.clone(),
+                scanned_at_unix: p.scanned_at_unix,
+                scan_ms: 0,
+                total_bytes: p.disk.bytes(0),
+                bloat_bytes: p.disk.bloat(0),
+                cleanup_estimate_bytes: 0,
+                trash_estimate_bytes: 0,
+                folders: [],
+                cleanup_categories: [],
+                fsevents_last_id: p.fsevents_last_id,
+                fsevents_uuid: p.fsevents_uuid.clone(),
+                fsevents_persistent: p.fsevents_persistent,
+                disk_tree_file: .None,
+                scan_mode_used: .None,
+            },
+            disk: p.disk.clone(),
+        }
+        .None => match load_latest_snapshot_bundle(cfg.state_dir, scan_root) {
+            .Ok(b) => b
+            .Err(problem) => return .Err(problem)
+        }
+    }
+    let max_age_secs = cfg.max_age_days.saturating_mul(86_400)
+    if max_age_secs > 0 && now.saturating_sub(bundle.snap.scanned_at_unix) > max_age_secs.to_u32() {
+        return .Err("SnapshotTooOld")
+    }
+    if bundle.snap.fsevents_last_id is .None { return .Err("NoFSEventsBaseline") }
+    if bundle.snap.fsevents_uuid is .None { return .Err("NoFSEventsUuid") }
+    if bundle.snap.fsevents_persistent == .Some(false) { return .Err("VolumeFSEventsNotPersistent") }
+    let since = bundle.snap.fsevents_last_id ?? 0
+    let collect = fsevents_collect_backend(cfg.backend, [scan_root.clone()], since)
+    if collect.unsupported { return .Err("FSEventsUnavailable") }
+    if !collect.volume_persistent { return .Err("VolumeFSEventsNotPersistent") }
+    if bundle.snap.fsevents_uuid is .Some(want) && want != collect.volume_uuid && collect.volume_uuid != "" {
+        return .Err("FSEventsUuidChanged")
+    }
+    if stream_requires_fallback(collect.stream_flags) is .Some(r) { return .Err(r) }
+    let d = bundle.disk
+    d.now = now
+    let dirs = dirs_for_events(scan_root, collect.events, collect.stream_flags)
+    let start = std.perf.now_ns()
+    let rescanned = run_partial_rescans(mut d, dirs)
+    d.finish()
+    let scan_ms = (std.perf.now_ns() - start) / 1_000_000
+    let diag = ScanDiagnostics {
+        mode_used: "incremental",
+        changed_dirs: dirs.clone(),
+        rescanned_bytes: rescanned,
+        fsevents_last_id: .Some(collect.last_id),
+        ..ScanDiagnostics {}
+    }
+    if cfg.verify {
+        let inc_total = d.bytes(0)
+        let (full, _) = finish_scan_disk(scan_root, now)
+        return .Ok((d, scan_ms, ScanDiagnostics { verify_drift_bytes: .Some(full.bytes(0).to_i64() - inc_total.to_i64()), ..diag }))
+    }
+    .Ok((d, scan_ms, diag))
+}
+
+struct IncrementalBundle { snap: SnapshotRecord, disk: Disk }
+
+fn snapshot_record_from_path(path: str) -> Result<SnapshotRecord, str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Err("SnapshotReadFailed") }
+    let text = std.text.from_utf8_lossy(raw)
+    match try std.json.decode<SnapshotRecord>(text) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("invalid snapshot json")
+    }
+}
+
+fn disk_tree_from_path(path: str) -> Result<Disk, str> needs { std.sys.Fs } {
+    try_load_disk_tree(path)
+}
+
+fn load_latest_snapshot_bundle(state_dir: str, root: str) -> Result<IncrementalBundle, str> needs { std.sys.Fs } {
+    let metas = list_snapshot_files(state_dir, .Some(root.clone()))
+    if metas.is_empty() { return .Err("NoSnapshot") }
+    let snap: SnapshotRecord = match snapshot_record_from_path(metas[0].path) {
+        .Ok(rec) => rec
+        .Err(p) => return .Err(p)
+    }
+    let tree_path = match snap.disk_tree_file {
+        .Some(p) => p
+        .None => disk_tree_path_for(metas[0].path.clone())
+    }
+    let disk: Disk = match disk_tree_from_path(tree_path) {
+        .Ok(d) => d
+        .Err(p) => return .Err(p)
+    }
+    if strip_slash(disk.root) != strip_slash(root) { return .Err("SnapshotRootMismatch") }
+    .Ok(IncrementalBundle { snap, disk })
+}
+
+fn dirs_for_events(root: str, events: Vec<RawFsevent>, stream_flags: u32) -> Vec<str> needs { std.sys.Fs } {
+    let raw = fsevents_dirs_to_rescan(root, events, stream_flags)
+    let out: Vec<str> = []
+    for p in raw {
+        if p == strip_slash(root) {
+            out.push(p.clone())
+            continue
+        }
+        if std.sys.Fs.exists(p) ?? false {
+            out.push(p.clone())
+        } else {
+            let parent = parent_dir(p)
+            if parent != "" && (std.sys.Fs.exists(parent) ?? false) { out.push(parent) }
+        }
+    }
+    collapse_scan_dirs(root, out)
+}
+
+fn run_partial_rescans(mut d: Disk, dirs: Vec<str>) -> u64 needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Fs, std.sys.Env } {
+    if dirs.is_empty() { return 0 }
+    let jobs: Vec<(u32, str)> = []
+    for dir in dirs {
+        let (dd, node_opt) = disk_node_at(move d, dir.clone())
+        d = dd
+        if node_opt is .Some(node) {
+            d.evict_subtree(node)
+            d.prepare_rescan_root(node)
+            jobs.push((node, dir.clone()))
+        } else if strip_slash(dir) == strip_slash(d.root) {
+            d.evict_subtree(0)
+            jobs.push((0, d.root.clone()))
+        } else {
+            let parent = parent_dir(dir)
+            let (dd2, pnode) = disk_node_at(move d, parent.clone())
+            d = dd2
+            if pnode is .Some(pn) {
+                d.prepare_rescan_root(pn)
+                jobs.push((pn, parent.clone()))
+            }
+        }
+    }
+    let unique_jobs = dedupe_jobs(jobs)
+    if unique_jobs.is_empty() { return 0 }
+    let next_id = disk_max_node_id(d)
+    let scan = Scan.new()
+    scan.linux_environment()
+    defer (move scan).close()
+    let before = d.bytes(0)
+    scope {
+        let reader = fork { scan.run_jobs(unique_jobs, next_id) }
+        while scan.merge_into(mut d, 1_000_000_000) { let _ = try { std.tasks.sleep(std.time.millis(2))? } catch { std.tasks.Cancelled { .. } => break } }
+        reader.join_ok()
+    }
+    d.bytes(0).saturating_sub(before)
+}
+
+fn dedupe_jobs(jobs: Vec<(u32, str)>) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = []
+    for job in jobs {
+        let (id, path) = job
+        let dup = false
+        for (_, p) in out.clone() { if p == path { dup = true } }
+        if !dup { out.push((id, path.clone())) }
+    }
+    out
+}
+
+pub fn snapshot_fsevents_fields(
+    root: str,
+    last_id: u64,
+    backend: FseventsBackend,
+) -> (Option<u64>, Option<str>, Option<bool>) needs { std.os.Libc, FseventsNative, std.mem.Arena } {
+    if backend is .Fake { last_id: fake_id, uuid, persistent, .. } {
+        let id = if fake_id > last_id { fake_id } else { last_id }
+        return (.Some(id), .Some(uuid.clone()), .Some(persistent))
+    }
+    if std.os.target_os() != 1 { return (.None, .None, .None) }
+    let uuid = match volume_fsevents_uuid(root) {
+        .Ok(v) => v
+        .Err(_) => ""
+    }
+    let persistent = volume_fsevents_persistent(root)
+    let collect = fsevents_collect_backend(backend, [root.clone()], last_id)
+    let id = if collect.last_id > last_id { collect.last_id } else { last_id }
+    (.Some(id), if uuid == "" { .None } else { .Some(uuid) }, .Some(persistent))
+}
+
+pub fn cached_scan_baseline(move entry: CachedScan) -> IncrementalBaseline {
+    IncrementalBaseline {
+        disk: entry.disk,
+        fsevents_last_id: entry.fsevents_last_id,
+        fsevents_uuid: entry.fsevents_uuid,
+        fsevents_persistent: entry.fsevents_persistent,
+        scanned_at_unix: entry.scanned_at,
+    }
+}

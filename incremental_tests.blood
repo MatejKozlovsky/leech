@@ -1,0 +1,36 @@
+/// Tests for FSEvents-driven incremental scan planning (fake event source).
+namespace leech
+
+test "collapse_scan_dirs keeps minimal ancestors" {
+    let root = "/vol/home"
+    let dirs = collapse_scan_dirs(root, ["/vol/home/a/b", "/vol/home/a", "/vol/home/c"])
+    assert dirs.len() == 2
+    assert dirs.contains("/vol/home/a")
+    assert dirs.contains("/vol/home/c")
+}
+
+test "stream_requires_fallback detects dropped events" {
+    assert stream_requires_fallback(FLAG_USER_DROPPED) == .Some("UserDropped")
+    assert stream_requires_fallback(FLAG_KERNEL_DROPPED) == .Some("KernelDropped")
+    assert stream_requires_fallback(FLAG_MUST_SCAN_SUBDIRS) == .Some("MustScanSubDirs")
+    assert stream_requires_fallback(FLAG_ITEM_CREATED) is .None
+}
+
+test "fsevents_dirs_to_rescan handles create modify delete rename flags" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let dir = std.r#test.TempDir.with_prefix("leech-inc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.write("$root/sub/file.txt", Vec.filled<u8>(10, 1))?
+        let events: Vec<RawFsevent> = [
+            RawFsevent { path: "$root/sub/file.txt", flags: FLAG_ITEM_MODIFIED },
+            RawFsevent { path: "$root/sub/gone.txt", flags: FLAG_ITEM_REMOVED },
+            RawFsevent { path: "$root/sub/newdir", flags: FLAG_ITEM_CREATED | FLAG_ITEM_IS_DIR },
+        ]
+        let dirs = fsevents_dirs_to_rescan(root, events, 0)
+        assert dirs.len() >= 1
+    }
+}
+
+priv const FLAG_ITEM_IS_DIR: u32 = 0x20_0000

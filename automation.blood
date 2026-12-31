@@ -55,6 +55,7 @@ pub struct McpLaunch {
     pub cache_max_entries: u64 = DEFAULT_MCP_CACHE_MAX_ENTRIES
     pub cache_max_bytes: u64 = DEFAULT_MCP_CACHE_MAX_BYTES
     pub plan_ttl_secs: u32 = DEFAULT_MCP_PLAN_TTL_SECS
+    pub incremental_max_age_days: u64 = DEFAULT_INCREMENTAL_MAX_AGE_DAYS
 }
 
 pub const DEFAULT_MCP_CACHE_TTL_SECS: u32 = 900
@@ -84,6 +85,7 @@ pub fn McpLaunch.clone_for_http(l: McpLaunch) -> McpLaunch {
         cache_max_entries: l.cache_max_entries,
         cache_max_bytes: l.cache_max_bytes,
         plan_ttl_secs: l.plan_ttl_secs,
+        incremental_max_age_days: l.incremental_max_age_days,
     }
 }
 
@@ -114,6 +116,7 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
     let cache_max_entries_slot: u64 = DEFAULT_MCP_CACHE_MAX_ENTRIES
     let cache_max_bytes_slot: u64 = DEFAULT_MCP_CACHE_MAX_BYTES
     let plan_ttl_slot: u32 = DEFAULT_MCP_PLAN_TTL_SECS
+    let incremental_max_age_days = DEFAULT_INCREMENTAL_MAX_AGE_DAYS
     let i: u64 = 0
     while i < args.len() {
         let flag = args[i]
@@ -199,6 +202,13 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
             i += 1
             continue
         }
+        if flag == "--incremental-max-age-days" {
+            if i + 1 >= args.len() { return .Err("missing value for --incremental-max-age-days") }
+            i += 1
+            incremental_max_age_days = std.num.parse_u64(args[i]) ?? return .Err("invalid --incremental-max-age-days")
+            i += 1
+            continue
+        }
         return .Err("unknown flag: $flag")
     }
     if allow_permanent_delete_flag && !allow_delete_flag { return .Err("--allow-permanent-delete requires --allow-delete") }
@@ -219,6 +229,7 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
         cache_max_entries: cache_max_entries_slot,
         cache_max_bytes: cache_max_bytes_slot,
         plan_ttl_secs: plan_ttl_slot,
+        incremental_max_age_days,
     })
 }
 

@@ -62,6 +62,22 @@ leech mcp --headless --automation-read-root "$HOME" --cache-ttl 900 --cache-max-
 
 **Human-readable sizes** in tool summaries use **decimal** KB/MB/GB (1000-based), not 1024-based KiB/MiB/GiB.
 
+### macOS incremental scans (FSEvents)
+
+On macOS, Leech can refresh in-process cache entries and on-disk snapshots using **FSEvents** instead of rereading the whole tree:
+
+- **In-process cache**: `acquire_scan` still uses `cache_take` / `cache_put` keyed by `scan_root`. A hit returns the cached tree (`mode_used: "cache"`). On miss or `refresh`, incremental work patches the prior `CachedScan` `Disk` when a baseline exists, then writes the updated entry back (never bypassing the cache).
+- **Persisted baseline**: Snapshot JSON (v2) stores `fsevents_last_id`, volume UUID, persistence flag, optional `disk_tree_file` (`.tree.json` beside the snapshot), and `scan_mode_used`. Incremental rescans load the latest bundle when no in-memory prior exists.
+- **MCP `mode`** on scan tools: `auto` (default), `incremental`, or `full`. Optional `verify: true` runs a shadow full scan and reports `verify_drift_bytes` in diagnostics.
+- **Fallbacks** to full scan include: non-macOS, missing baseline, snapshot older than `--incremental-max-age-days` (default **7**), FSEvents unavailable, volume UUID change, kernel/user dropped events, `MustScanSubDirs`, or non-persistent volume flags.
+- **Full Disk Access**: Native FSEvents collection needs macOS permission to read change streams on the granted roots (same class of access as indexing tools).
+
+CLI timing without MCP:
+
+```sh
+leech /System/Volumes/Data/Users/you --time --incremental
+```
+
 **Register in Grok Bot (or any remote MCP client):**
 
 - URL: `https://<host>:<port>/mcp`
@@ -85,7 +101,7 @@ Save to `~/Library/LaunchAgents/com.github.cyriltovena.leech.mcp.plist`, then `l
 | Tool | Purpose |
 | --- | --- |
 | `agent_folders` | Granted read/write roots and maintenance flags |
-| `scan_path` | Scan `path`; optional `refresh` bypasses in-process cache |
+| `scan_path` | Scan `path`; optional `refresh`, `mode` (`auto`/`incremental`/`full`), `verify` |
 | `largest_entries` | Largest entries under `path`; default `kind: "folders"` and `depth: 1` (direct children). Use `kind: "both"` and `depth` when you need files deeper in the tree. |
 | `cleanup_candidates` | Rebuildable caches and similar paths |
 | `volume_space` | Free/total bytes on the volume for `path` |
@@ -97,7 +113,7 @@ Save to `~/Library/LaunchAgents/com.github.cyriltovena.leech.mcp.plist`, then `l
 
 Every read-only tool carries MCP annotations: `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, plus a human `title`.
 
-Scan-related tools return `scanned_at_unix` and `from_cache`. Persisted snapshots live under the state dir (default: `~/Library/Application Support/com.github.cyriltovena.leech/mcp-snapshots` on macOS, XDG state on Linux, `%LOCALAPPDATA%` on Windows), pruned to ~30 JSON files per scan root.
+Scan-related tools return `scanned_at_unix`, `from_cache`, and diagnostics (`mode_used`, `fallback_reason`, `changed_dirs`, `rescanned_bytes`, `fsevents_last_id`, optional `verify_drift_bytes`). Persisted snapshots live under the state dir (default: `~/Library/Application Support/com.github.cyriltovena.leech/mcp-snapshots` on macOS, XDG state on Linux, `%LOCALAPPDATA%` on Windows), pruned to ~30 JSON files per scan root.
 
 ### Gated destructive (flags required)
 
@@ -153,6 +169,9 @@ Successful or attempted deletes append JSON lines to `$state_dir/audit.jsonl`:
 | `mcp_adapter.blood` | Tool catalog, annotations, stdio loop |
 | `mcp_http.blood` | Bearer auth, HTTP `/mcp`, LaunchAgent plist |
 | `mcp_session.blood` | In-process scan cache (Disk + LRU + TTL) |
+| `incremental.blood` | Scan modes, partial rescans, diagnostics |
+| `fsevents.blood` | FSEvents flags, fake test backend, dir collapse |
+| `disk_persist.blood` | `.tree.json` disk serialization for snapshots |
 | `mcp_snapshots.blood` | Persisted snapshots and diffs |
 | `mcp_maintenance.blood` | Disk status, reclaim, plans, tmutil, audit |
 

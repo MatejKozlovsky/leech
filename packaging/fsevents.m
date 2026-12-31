@@ -1,0 +1,158 @@
+// macOS FSEvents collector for Leech incremental scans.
+#import <CoreServices/CoreServices.h>
+#import <sys/stat.h>
+#include <dirent.h>
+#include <limits.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    LEECH_FSE_OK = 0,
+    LEECH_FSE_UNSUPPORTED = 1,
+    LEECH_FSE_ERR = 2,
+};
+
+int leech_fsevents_volume_uuid(const char *path, char out_uuid[37]) {
+    struct stat st;
+    if (!path || !out_uuid || stat(path, &st) != 0) return LEECH_FSE_ERR;
+    CFUUIDRef uuid = FSEventsCopyUUIDForDevice(st.st_dev);
+    if (!uuid) {
+        out_uuid[0] = '\0';
+        return LEECH_FSE_ERR;
+    }
+    CFStringRef s = CFUUIDCreateString(kCFAllocatorDefault, uuid);
+    CFRelease(uuid);
+    if (!s) {
+        out_uuid[0] = '\0';
+        return LEECH_FSE_ERR;
+    }
+    Boolean ok = CFStringGetCString(s, out_uuid, 37, kCFStringEncodingUTF8);
+    CFRelease(s);
+    return ok ? LEECH_FSE_OK : LEECH_FSE_ERR;
+}
+
+static int fs_supports_persistent(const char *path) {
+    struct statfs sfs;
+    if (statfs(path, &sfs) != 0) return 0;
+    if ((sfs.f_flags & MNT_LOCAL) == 0) return 0;
+    const char *fst = sfs.f_fstypename;
+    if (!fst) return 0;
+    return strcmp(fst, "apfs") == 0 || strcmp(fst, "hfs") == 0;
+}
+
+int leech_fsevents_volume_persistent(const char *path, int *persistent_out) {
+    if (!path || !persistent_out) return LEECH_FSE_ERR;
+    *persistent_out = fs_supports_persistent(path);
+    return LEECH_FSE_OK;
+}
+
+typedef struct {
+    uint64_t since;
+    uint64_t last_id;
+    uint32_t aggregate_flags;
+    char *paths;
+    size_t paths_cap;
+    uint32_t *path_lens;
+    size_t max_events;
+    size_t count;
+    int done;
+} CollectCtx;
+
+static void fse_callback(
+    ConstFSEventStreamRef stream,
+    void *info,
+    size_t num,
+    void *paths,
+    const FSEventStreamEventFlags flags[],
+    const FSEventStreamEventId ids[]) {
+    (void)stream;
+    CollectCtx *ctx = (CollectCtx *)info;
+    char **cpaths = (char **)paths;
+    for (size_t i = 0; i < num; i++) {
+        ctx->aggregate_flags |= flags[i];
+        if (ids[i] > ctx->last_id) ctx->last_id = ids[i];
+        if ((flags[i] & kFSEventStreamEventFlagHistoryDone) != 0) {
+            ctx->done = 1;
+            continue;
+        }
+        if (!cpaths[i] || ctx->count >= ctx->max_events) continue;
+        size_t off = 0;
+        for (size_t j = 0; j < ctx->count; j++) off += ctx->path_lens[j] + 1;
+        size_t len = strlen(cpaths[i]);
+        if (off + len + 1 > ctx->paths_cap) continue;
+        memcpy(ctx->paths + off, cpaths[i], len + 1);
+        ctx->path_lens[ctx->count] = (uint32_t)len;
+        ctx->count++;
+    }
+}
+
+int leech_fsevents_collect(
+    const char *root,
+    uint64_t since_id,
+    uint64_t *out_last_id,
+    uint32_t *out_flags,
+    char *out_paths,
+    size_t out_paths_cap,
+    uint32_t *out_path_lens,
+    size_t max_events,
+    size_t *out_event_count) {
+    if (!root || !out_last_id || !out_flags || !out_paths || !out_path_lens || !out_event_count)
+        return LEECH_FSE_ERR;
+    *out_event_count = 0;
+    *out_flags = 0;
+    *out_last_id = since_id;
+
+    CFStringRef path = CFStringCreateWithCString(kCFAllocatorDefault, root, kCFStringEncodingUTF8);
+    if (!path) return LEECH_FSE_ERR;
+    CFArrayRef arr = CFArrayCreate(kCFAllocatorDefault, (const void **)&path, 1, &kCFTypeArrayCallBacks);
+    CFRelease(path);
+    if (!arr) return LEECH_FSE_ERR;
+
+    CollectCtx ctx = {
+        .since = since_id,
+        .last_id = since_id,
+        .paths = out_paths,
+        .paths_cap = out_paths_cap,
+        .path_lens = out_path_lens,
+        .max_events = max_events,
+        .count = 0,
+        .done = 0,
+    };
+
+    FSEventStreamContext fctx = {0, &ctx, NULL, NULL, NULL};
+    FSEventStreamRef stream = FSEventStreamCreate(
+        kCFAllocatorDefault,
+        fse_callback,
+        &fctx,
+        arr,
+        since_id,
+        0.0,
+        kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
+    if (!stream) {
+        CFRelease(arr);
+        return LEECH_FSE_ERR;
+    }
+    CFRelease(arr);
+
+    FSEventStreamScheduleWithRunLoop(stream, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+    if (!FSEventStreamStart(stream)) {
+        FSEventStreamInvalidate(stream);
+        FSEventStreamRelease(stream);
+        return LEECH_FSE_ERR;
+    }
+
+    const CFTimeInterval deadline = CFAbsoluteTimeGetCurrent() + 30.0;
+    while (!ctx.done && CFAbsoluteTimeGetCurrent() < deadline) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+    }
+
+    FSEventStreamStop(stream);
+    FSEventStreamInvalidate(stream);
+    FSEventStreamRelease(stream);
+
+    *out_last_id = ctx.last_id;
+    *out_flags = ctx.aggregate_flags;
+    *out_event_count = ctx.count;
+    return LEECH_FSE_OK;
+}

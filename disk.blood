@@ -377,6 +377,79 @@ fn Disk.covered(d: Disk, node: u32) -> bool {
 }
 
 /// Takes an item that went to the Trash out of every total.
+/// Removes every descendant of `node` from totals and marks them unseen (for incremental rescans).
+pub fn Disk.evict_subtree(mut d: Disk, node: u32) {
+    let stack: Vec<u32> = []
+    let child = d.nodes[node.to_u64()].first
+    while child != NONE {
+        stack.push(child)
+        child = d.nodes[child.to_u64()].next
+    }
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch { NotFound {} => break }
+        let sub = d.nodes[cur.to_u64()].first
+        while sub != NONE {
+            stack.push(sub)
+            sub = d.nodes[sub.to_u64()].next
+        }
+        d.subtract_node(cur)
+        d.unlink_sibling(cur)
+        d.nodes[cur.to_u64()].role = UNSEEN
+        d.nodes[cur.to_u64()].first = NONE
+        d.nodes[cur.to_u64()].next = NONE
+        if d.item_at(cur) is .Some(ix) { d.items[ix].gone = true }
+    }
+    d.prepare_rescan_root(node)
+}
+
+/// Clears a directory node's scanned children so it can be listed again.
+pub fn Disk.prepare_rescan_root(mut d: Disk, node: u32) {
+    let bytes = d.bytes(node)
+    if bytes > 0 { d.subtract_node(node) }
+    d.nodes[node.to_u64()].first = NONE
+    d.nodes[node.to_u64()].files = 0
+    d.nodes[node.to_u64()].bytes = 0
+    d.nodes[node.to_u64()].bloat = 0
+    d.nodes[node.to_u64()].newest = 0
+    d.nodes[node.to_u64()].incomplete = false
+}
+
+priv fn Disk.subtract_node(mut d: Disk, node: u32) {
+    let bytes = d.bytes(node)
+    if bytes == 0 { return }
+    let files = if d.is_dir(node) { d.nodes[node.to_u64()].files } else { 1u32 }
+    d.files = d.files.saturating_sub(files.to_u64())
+    let i = node.to_u64()
+    loop {
+        d.nodes[i].files = d.nodes[i].files.saturating_sub(files)
+        d.nodes[i].bytes = d.nodes[i].bytes.saturating_sub(bytes)
+        let b = d.nodes[i].bloat
+        let drop = std.num.min(bytes, b)
+        d.nodes[i].bloat = b.saturating_sub(drop)
+        if i == 0 { break }
+        i = d.nodes[i].parent.to_u64()
+        continue()
+    }
+}
+
+priv fn Disk.unlink_sibling(mut d: Disk, node: u32) {
+    let parent = d.parent(node)
+    if parent == node { return }
+    let p = parent.to_u64()
+    let prev = NONE
+    let cur = d.nodes[p].first
+    while cur != NONE {
+        if cur == node {
+            let next = d.nodes[node.to_u64()].next
+            if prev == NONE { d.nodes[p].first = next } else { d.nodes[prev.to_u64()].next = next }
+            d.nodes[node.to_u64()].next = NONE
+            return
+        }
+        prev = cur
+        cur = d.nodes[cur.to_u64()].next
+    }
+}
+
 pub fn Disk.remove(mut d: Disk, node: u32) {
     let bytes = d.bytes(node)
     if bytes == 0 { return }

@@ -86,7 +86,7 @@ def fail(msg):
     print(f"[accept] FAIL: {msg}", file=sys.stderr)
     sys.exit(1)
 
-def server(extra):
+def server(extra, env=None):
     args = [
         BIN, "mcp", "--headless",
         "--automation-read-root", BIG,
@@ -94,6 +94,9 @@ def server(extra):
         "--state-dir", STATE,
         *extra,
     ]
+    pop_env = os.environ.copy()
+    if env:
+        pop_env.update(env)
     p = subprocess.Popen(
         args,
         stdin=subprocess.PIPE,
@@ -101,6 +104,7 @@ def server(extra):
         stderr=subprocess.PIPE,
         text=True,
         bufsize=1,
+        env=pop_env,
     )
     init = {
         "jsonrpc": "2.0",
@@ -268,6 +272,148 @@ if err:
 print("[accept] PASS: check 11 list_local_snapshots always read-only")
 p11.kill()
 p11.wait(timeout=5)
+
+# check 12: incremental scan modes (FSEvents on macOS; fake env on Linux)
+INC = f"{T}/incremental-root"
+rm(INC)
+os.makedirs(f"{INC}/sub", exist_ok=True)
+dd_zero(f"{INC}/sub/base.bin", 100_000)
+STATE_INC = f"{STATE}/incremental"
+os.makedirs(STATE_INC, exist_ok=True)
+is_darwin = os.uname().sysname == "Darwin"
+inc_extra = ["--state-dir", STATE_INC, "--incremental-max-age-days", "7"]
+if not is_darwin:
+    inc_extra += ["--cache-max-bytes", "500000000"]
+
+def fake_seed_env():
+    if is_darwin:
+        return {}
+    return {"LEECH_MCP_FSEVENTS_FAKE": "1"}
+
+def fake_event_env(path):
+    if is_darwin:
+        return {}
+    return {"LEECH_MCP_FSEVENTS_FAKE_PATH": path}
+
+# 12a: full baseline then incremental after touching a file (new server picks up fake event env)
+p_inc_full = server(inc_extra, fake_seed_env())
+err, _, st_full = rpc(p_inc_full, "scan_path", {"path": INC, "mode": "full"})
+if err:
+    fail(f"12a full scan: {st_full}")
+total_after_full = (st_full.get("report") or {}).get("total_bytes")
+if total_after_full is None:
+    fail(f"12a missing total_bytes: {st_full!r}")
+p_inc_full.kill()
+p_inc_full.wait(timeout=5)
+
+touched = f"{INC}/sub/touched.bin"
+with open(touched, "wb") as f:
+    f.write(b"\0" * 400_000)
+p_inc = server(inc_extra, fake_event_env(touched))
+err, _, st_inc = rpc(p_inc, "scan_path", {"path": INC, "mode": "incremental"})
+if err:
+    fail(f"12a incremental: {st_inc}")
+if st_inc.get("mode_used") != "incremental":
+    fail(f"12a mode_used: {st_inc.get('mode_used')!r}")
+changed = st_inc.get("changed_dirs") or []
+if len(changed) < 1:
+    fail(f"12a changed_dirs: {changed!r}")
+total_inc = (st_inc.get("report") or {}).get("total_bytes", st_inc.get("total_bytes"))
+if total_inc is None:
+    fail(f"12a incremental total missing: {st_inc!r}")
+expected_min = total_after_full + 300_000
+if total_inc < expected_min:
+    fail(f"12a total too small: full={total_after_full} inc={total_inc} expected>={expected_min}")
+print("[accept] PASS: check 12a incremental after touch")
+
+def make_snapshot_stale(state_dir, scanned_at=1):
+    idx_path = f"{state_dir}/snapshot-index.json"
+    if not os.path.isfile(idx_path):
+        fail(f"missing snapshot index: {idx_path}")
+    with open(idx_path, encoding="utf-8") as f:
+        idx = json.load(f)
+    for entry in idx.get("entries", []):
+        entry["scanned_at_unix"] = scanned_at
+        snap_path = entry.get("path")
+        if snap_path and os.path.isfile(snap_path):
+            with open(snap_path, encoding="utf-8") as sf:
+                snap = json.load(sf)
+            snap["scanned_at_unix"] = scanned_at
+            with open(snap_path, "w", encoding="utf-8") as sf:
+                json.dump(snap, sf)
+    with open(idx_path, "w", encoding="utf-8") as f:
+        json.dump(idx, f)
+
+# 12b: auto falls back without baseline (or snapshot too old)
+FB_STATE = f"{STATE}/incremental-fallback"
+os.makedirs(FB_STATE, exist_ok=True)
+p_fb = server(
+    ["--state-dir", FB_STATE, "--incremental-max-age-days", "1"],
+    fake_seed_env(),
+)
+rpc(p_fb, "scan_path", {"path": INC, "mode": "full", "refresh": True})
+make_snapshot_stale(FB_STATE, scanned_at=1)
+p_fb.kill()
+p_fb.wait(timeout=5)
+p_fb = server(
+    ["--state-dir", FB_STATE, "--incremental-max-age-days", "1"],
+    fake_seed_env(),
+)
+err, _, st_old = rpc(p_fb, "scan_path", {"path": INC, "mode": "auto"})
+if err:
+    fail(f"12b auto old snapshot: {st_old}")
+reason = st_old.get("fallback_reason") or ""
+if reason != "SnapshotTooOld":
+    fail(f"12b expected SnapshotTooOld fallback: {st_old!r}")
+if st_old.get("mode_used") != "full":
+    fail(f"12b mode_used after SnapshotTooOld: {st_old.get('mode_used')!r}")
+STATE_FRESH = f"{STATE}/incremental-nobase"
+os.makedirs(STATE_FRESH, exist_ok=True)
+p_nb = server(["--state-dir", STATE_FRESH], fake_seed_env())
+err, _, st_nb = rpc(p_nb, "scan_path", {"path": INC, "mode": "incremental"})
+if err:
+    fail(f"12b no baseline: {st_nb}")
+if st_nb.get("fallback_reason") != "NoFSEventsBaseline":
+    fail(f"12b expected NoFSEventsBaseline: {st_nb!r}")
+if st_nb.get("mode_used") != "full":
+    fail(f"12b mode_used without baseline: {st_nb.get('mode_used')!r}")
+print("[accept] PASS: check 12b auto/incremental fallback")
+
+# 12c: verify=true reports zero drift vs shadow full scan
+STATE_VER = f"{STATE}/incremental-verify"
+os.makedirs(STATE_VER, exist_ok=True)
+ver_extra = ["--state-dir", STATE_VER, "--incremental-max-age-days", "7"]
+if not is_darwin:
+    ver_extra += ["--cache-max-bytes", "500000000"]
+p_ver_full = server(ver_extra, fake_seed_env())
+rpc(p_ver_full, "scan_path", {"path": INC, "mode": "full", "refresh": True})
+p_ver_full.kill()
+p_ver_full.wait(timeout=5)
+p_ver = server(ver_extra, fake_event_env(touched))
+err, _, st_v = rpc(p_ver, "scan_path", {"path": INC, "mode": "incremental", "verify": True})
+if err:
+    fail(f"12c verify scan: {st_v}")
+drift = st_v.get("verify_drift_bytes")
+if drift is not None and drift != 0:
+    fail(f"12c verify_drift_bytes: {drift!r}")
+print("[accept] PASS: check 12c verify zero drift")
+
+# 12d: cache hit reports mode_used cache
+p_cache2 = server(inc_extra + ["--cache-ttl", "900"], fake_seed_env())
+err, _, st_c1 = rpc(p_cache2, "scan_path", {"path": INC, "mode": "full"})
+if err:
+    fail(f"12d warm cache: {st_c1}")
+err, _, st_c2 = rpc(p_cache2, "scan_path", {"path": INC})
+if err:
+    fail(f"12d cache hit: {st_c2}")
+if st_c2.get("from_cache") is not True:
+    fail(f"12d from_cache: {st_c2!r}")
+if st_c2.get("mode_used") != "cache":
+    fail(f"12d mode_used cache: {st_c2.get('mode_used')!r}")
+print("[accept] PASS: check 12d cache mode_used")
+for proc in (p_inc, p_fb, p_nb, p_ver, p_cache2):
+    proc.kill()
+    proc.wait(timeout=5)
 
 # check 7 gated cleanup
 p_g = server([
