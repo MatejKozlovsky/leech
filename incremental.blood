@@ -192,9 +192,10 @@ fn load_latest_snapshot_bundle(state_dir: str, root: str) -> Result<IncrementalB
 fn dirs_for_events(root: str, events: Vec<RawFsevent>, stream_flags: u32) -> Vec<str> needs { std.sys.Fs } {
     let raw = fsevents_dirs_to_rescan(root, events, stream_flags)
     let out: Vec<str> = []
-    let root_id = fsevents_path_identity(root)
-    for p in raw {
-        if p == root_id {
+    let scan_root = strip_slash(root)
+    for mapped in raw {
+        let p = fsevents_restore_scan_path(root, mapped)
+        if p == scan_root {
             out.push(p.clone())
             continue
         }
@@ -205,7 +206,10 @@ fn dirs_for_events(root: str, events: Vec<RawFsevent>, stream_flags: u32) -> Vec
             if parent != "" && (std.sys.Fs.exists(parent) ?? false) { out.push(parent) }
         }
     }
-    collapse_scan_dirs(root, out)
+    let collapsed = collapse_scan_dirs(root, out)
+    let restored: Vec<str> = []
+    for p in collapsed { restored.push(fsevents_restore_scan_path(root, p)) }
+    restored
 }
 
 fn run_partial_rescans(mut d: Disk, dirs: Vec<str>) -> u64 needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Fs, std.sys.Env } {

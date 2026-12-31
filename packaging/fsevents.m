@@ -65,6 +65,7 @@ typedef struct {
     size_t max_events;
     size_t count;
     volatile int done;
+    int overflow;
 } CollectCtx;
 
 static void fse_callback(
@@ -85,12 +86,19 @@ static void fse_callback(
             ctx->done = 1;
             continue;
         }
-        if (!cpaths || !cpaths[i] || ctx->count >= ctx->max_events || !ctx->paths || !ctx->path_lens) continue;
+        if (!cpaths || !cpaths[i] || !ctx->paths || !ctx->path_lens) continue;
+        if (ctx->count >= ctx->max_events) {
+            ctx->overflow = 1;
+            continue;
+        }
         size_t off = 0;
         for (size_t j = 0; j < ctx->count; j++) off += (size_t)ctx->path_lens[j] + 1;
         size_t len = strlen(cpaths[i]);
         if (len > UINT32_MAX - 1) continue;
-        if (off + len + 1 > ctx->paths_cap) continue;
+        if (off + len + 1 > ctx->paths_cap) {
+            ctx->overflow = 1;
+            continue;
+        }
         memcpy(ctx->paths + off, cpaths[i], len + 1);
         ctx->path_lens[ctx->count] = (uint32_t)len;
         if (ctx->event_flags) ctx->event_flags[ctx->count] = flags[i];
@@ -109,7 +117,7 @@ int leech_fsevents_collect(
     uint64_t max_events,
     uint64_t *out_event_count,
     uint32_t *out_event_flags) {
-    if (!root || !out_last_id || !out_flags || !out_paths || !out_path_lens || !out_event_count)
+    if (!root || !out_last_id || !out_flags || !out_paths || !out_path_lens || !out_event_count || !out_event_flags)
         return LEECH_FSE_ERR;
     if (root[0] == '\0' || out_paths_cap == 0 || max_events == 0) return LEECH_FSE_ERR;
     if (max_events > 8192) return LEECH_FSE_ERR;
@@ -136,6 +144,7 @@ int leech_fsevents_collect(
         .max_events = (size_t)max_events,
         .count = 0,
         .done = 0,
+        .overflow = 0,
     };
 
     FSEventStreamContext fctx = {.version = 0, .info = &ctx, .retain = NULL, .release = NULL, .copyDescription = NULL};
@@ -173,6 +182,9 @@ int leech_fsevents_collect(
     FSEventStreamInvalidate(stream);
     FSEventStreamRelease(stream);
     queue = NULL;
+
+    if (!ctx.done) return LEECH_FSE_ERR;
+    if (ctx.overflow) ctx.aggregate_flags |= kFSEventStreamEventFlagMustScanSubDirs;
 
     *out_last_id = ctx.last_id;
     *out_flags = ctx.aggregate_flags;

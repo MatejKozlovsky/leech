@@ -1,6 +1,20 @@
 /// Tests for FSEvents-driven incremental scan planning (fake event source).
 namespace leech
 
+test "FSEvents flag constants match macOS FSEvents.h" {
+    assert FLAG_MUST_SCAN_SUBDIRS == 0x1
+    assert FLAG_USER_DROPPED == 0x2
+    assert FLAG_KERNEL_DROPPED == 0x4
+    assert FLAG_HISTORY_DONE == 0x10
+    assert FLAG_ITEM_CREATED == 0x100
+    assert FLAG_ITEM_REMOVED == 0x200
+    assert FLAG_ITEM_INODE_META_MOD == 0x400
+    assert FLAG_ITEM_RENAMED == 0x800
+    assert FLAG_ITEM_MODIFIED == 0x1000
+    assert FLAG_ITEM_IS_FILE == 0x1_0000
+    assert FLAG_ITEM_IS_DIR == 0x2_0000
+}
+
 test "collapse_scan_dirs keeps minimal ancestors" {
     let root = "/vol/home"
     let dirs = collapse_scan_dirs(root, ["/vol/home/a/b", "/vol/home/a", "/vol/home/c"])
@@ -14,14 +28,16 @@ test "stream_requires_fallback detects dropped events" {
     assert stream_requires_fallback(FLAG_KERNEL_DROPPED) == .Some("KernelDropped")
     assert stream_requires_fallback(FLAG_MUST_SCAN_SUBDIRS) == .Some("MustScanSubDirs")
     assert stream_requires_fallback(FLAG_ITEM_CREATED) is .None
+    assert stream_requires_fallback(FLAG_ITEM_REMOVED) is .None
+    assert stream_requires_fallback(FLAG_ITEM_IS_DIR) is .None
 }
 
 test "fsevents_dirs_to_rescan handles create modify delete rename flags" {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
         let root = "/vol/scan"
         let events: Vec<RawFsevent> = [
-            RawFsevent { path: "/vol/scan/sub/file.txt", flags: FLAG_ITEM_MODIFIED },
-            RawFsevent { path: "/vol/scan/sub/gone.txt", flags: FLAG_ITEM_REMOVED },
+            RawFsevent { path: "/vol/scan/sub/file.txt", flags: FLAG_ITEM_MODIFIED | FLAG_ITEM_IS_FILE },
+            RawFsevent { path: "/vol/scan/sub/gone.txt", flags: FLAG_ITEM_REMOVED | FLAG_ITEM_IS_FILE },
             RawFsevent { path: "/vol/scan/sub/newdir", flags: FLAG_ITEM_CREATED | FLAG_ITEM_IS_DIR },
         ]
         let dirs = fsevents_dirs_to_rescan(root, events, 0)
@@ -34,10 +50,123 @@ test "fsevents_path_identity aligns private and var scan roots" {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
         let root = "/private/var/leech-root"
         let events: Vec<RawFsevent> = [
-            RawFsevent { path: "/var/leech-root/sub/changed.bin", flags: FLAG_ITEM_MODIFIED },
+            RawFsevent { path: "/var/leech-root/sub/changed.bin", flags: FLAG_ITEM_MODIFIED | FLAG_ITEM_IS_FILE },
         ]
         let dirs = fsevents_dirs_to_rescan(root, events, 0)
         assert dirs.len() == 1
         assert dirs[0] == "/var/leech-root/sub"
+    }
+}
+
+test "directory ItemIsDir on sub is not treated as a removal of the scan root" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let root = "/vol/scan"
+        let events: Vec<RawFsevent> = [
+            RawFsevent { path: "/vol/scan/sub", flags: FLAG_ITEM_CREATED | FLAG_ITEM_IS_DIR },
+            RawFsevent { path: "/vol/scan/sub/touched.bin", flags: FLAG_ITEM_CREATED | FLAG_ITEM_MODIFIED | FLAG_ITEM_IS_FILE },
+        ]
+        let dirs = fsevents_dirs_to_rescan(root, events, 0)
+        assert dirs.len() == 1
+        assert dirs[0] == "/vol/scan/sub"
+    }
+}
+
+test "root directory metadata is dropped when a child subdirectory also changed" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let root = "/vol/scan"
+        let events: Vec<RawFsevent> = [
+            RawFsevent { path: "/vol/scan", flags: FLAG_ITEM_INODE_META_MOD | FLAG_ITEM_IS_DIR },
+            RawFsevent { path: "/vol/scan/sub", flags: FLAG_ITEM_MODIFIED | FLAG_ITEM_IS_DIR },
+            RawFsevent { path: "/vol/scan/sub/touched.bin", flags: FLAG_ITEM_CREATED | FLAG_ITEM_IS_FILE },
+        ]
+        let dirs = fsevents_dirs_to_rescan(root, events, 0)
+        assert dirs.len() == 1
+        assert dirs[0] == "/vol/scan/sub"
+    }
+}
+
+test "a file created directly in the scan root still rescans the root" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let root = "/vol/scan"
+        let events: Vec<RawFsevent> = [
+            RawFsevent { path: "/vol/scan", flags: FLAG_ITEM_MODIFIED | FLAG_ITEM_IS_DIR },
+            RawFsevent { path: "/vol/scan/direct.bin", flags: FLAG_ITEM_CREATED | FLAG_ITEM_IS_FILE },
+        ]
+        let dirs = fsevents_dirs_to_rescan(root, events, 0)
+        assert dirs.len() == 1
+        assert dirs[0] == "/vol/scan"
+    }
+}
+
+priv fn test_inc_opts(move mode: ScanMode) -> AcquireScanOpts {
+    AcquireScanOpts { refresh: false, mode, verify: false, backend: .Real }
+}
+
+test "macOS real FSEvents incremental scan reports the changed subdirectory" {
+    if std.os.target_os() != 1 { return }
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks, std.mem.Arena, FseventsNative } {
+        for trial in 0..3u64 {
+            let dir = std.r#test.TempDir.with_prefix("leech-fse-inc")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let state = std.r#test.TempDir.with_prefix("leech-fse-state")?
+            defer std.r#test.TempDir.close_quiet(move state)
+            let root = dir.path()
+            std.sys.Fs.make_dir_all("$root/sub")?
+            std.sys.Fs.write("$root/sub/base.bin", std.bytes.Bytes.zeroed(100_000).into_vec())?
+            let state_dir = state.path()
+            let read = ReadRoots.new()
+            assert ReadRoots.add(mut read, root) is .Ok(_)
+            let launch = McpLaunch {
+                read,
+                write: WriteRoots.new(),
+                state_dir: state_dir.clone(),
+                protect: [],
+                allow_delete: false,
+                allow_permanent_delete: false,
+                allow_snapshot_delete: false,
+                cache_ttl_secs: 900,
+                cache_max_entries: 16,
+                cache_max_bytes: DEFAULT_MCP_CACHE_MAX_BYTES,
+                incremental_max_age_days: DEFAULT_INCREMENTAL_MAX_AGE_DAYS,
+            }
+            let now: u32 = 2_100_000_000 + trial.to_u32()
+            let (full_res, _) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, test_inc_opts(.Full), now)
+            match full_res {
+                .Ok(acq) => {
+                    assert acq.diagnostics.mode_used == "full"
+                    assert acq.diagnostics.fsevents_last_id is .Some(_)
+                }
+                .Err(_) => assert false
+            }
+            std.sys.Fs.write("$root/sub/touched.bin", std.bytes.Bytes.zeroed(400_000).into_vec())?
+            let _ = try { std.tasks.sleep(std.time.millis(2000))? } catch { std.tasks.Cancelled { .. } => () }
+            let (inc_res, cache_inc) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, test_inc_opts(.Incremental), now + 1)
+            match inc_res {
+                .Ok(acq) => {
+                    assert acq.diagnostics.mode_used == "incremental"
+                    assert acq.diagnostics.fallback_reason is .None
+                    assert acq.diagnostics.fsevents_last_id is .Some(_)
+                    let changed = acq.diagnostics.changed_dirs.clone()
+                    assert changed.len() >= 1
+                    let saw_sub = false
+                    for d in changed { if d.contains("/sub") { saw_sub = true } }
+                    assert saw_sub
+                    let saw_root_only = changed.len() == 1 && !changed[0].contains("/sub")
+                    assert !saw_root_only
+                    let bytes = match acq.held_disk {
+                        .Some(disk) => disk.bytes(0)
+                        .None => {
+                            let (taken, _) = cache_take(move cache_inc, acq.cache_key.clone())
+                            match taken {
+                                .Ok(entry) => entry.disk.bytes(0)
+                                .Err(_) => 0
+                            }
+                        }
+                    }
+                    assert bytes >= 500_000
+                }
+                .Err(_) => assert false
+            }
+        }
     }
 }

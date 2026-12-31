@@ -1,19 +1,25 @@
 /// macOS FSEvents helpers for incremental scans (stubbed on Linux/Windows).
 namespace leech
 
-pub const FLAG_HISTORY_DONE: u32 = 0x10
+/// Values match `<FSEvents.h>` (`kFSEventStreamEventFlag*`). File-level bits start at 0x100.
+pub const FLAG_MUST_SCAN_SUBDIRS: u32 = 0x1
 pub const FLAG_USER_DROPPED: u32 = 0x2
 pub const FLAG_KERNEL_DROPPED: u32 = 0x4
+pub const FLAG_HISTORY_DONE: u32 = 0x10
 pub const FLAG_ROOT_CHANGED: u32 = 0x20
 pub const FLAG_MOUNT: u32 = 0x40
 pub const FLAG_UNMOUNT: u32 = 0x80
-pub const FLAG_MUST_SCAN_SUBDIRS: u32 = 0x200
-pub const FLAG_ITEM_CREATED: u32 = 0x1_0000
-pub const FLAG_ITEM_REMOVED: u32 = 0x2_0000
-pub const FLAG_ITEM_INODE_META_MOD: u32 = 0x4_0000
-pub const FLAG_ITEM_RENAMED: u32 = 0x8_0000
-pub const FLAG_ITEM_MODIFIED: u32 = 0x10_0000
-pub const FLAG_ITEM_IS_DIR: u32 = 0x20_0000
+pub const FLAG_ITEM_CREATED: u32 = 0x100
+pub const FLAG_ITEM_REMOVED: u32 = 0x200
+pub const FLAG_ITEM_INODE_META_MOD: u32 = 0x400
+pub const FLAG_ITEM_RENAMED: u32 = 0x800
+pub const FLAG_ITEM_MODIFIED: u32 = 0x1000
+pub const FLAG_ITEM_FINDER_INFO_MOD: u32 = 0x2000
+pub const FLAG_ITEM_CHANGE_OWNER: u32 = 0x4000
+pub const FLAG_ITEM_XATTR_MOD: u32 = 0x8000
+pub const FLAG_ITEM_IS_FILE: u32 = 0x1_0000
+pub const FLAG_ITEM_IS_DIR: u32 = 0x2_0000
+pub const FLAG_ITEM_CLONED: u32 = 0x40_0000
 
 pub const MAX_FSEVENTS: u64 = 8192
 pub const PATH_BUF: u64 = 4 * 1024 * 1024
@@ -153,7 +159,7 @@ pub fn fsevents_collect_backend(backend: FseventsBackend, roots: Vec<str>, since
             volume_persistent: persistent,
             unsupported: false,
             native_error: true,
-            error_detail: .Some("collect rc=$rc"),
+            error_detail: .Some("FSEvents collect failed (rc=$rc)"),
         }
     }
     let count = count_out.value
@@ -189,24 +195,67 @@ pub fn fsevents_path_identity(path: str) -> str {
     p
 }
 
+/// Map an identity path (`/var/...`) back onto the scan root's original prefix (`/private/var/...`).
+pub fn fsevents_restore_scan_path(root: str, path: str) -> str {
+    let r = strip_slash(root)
+    let r_id = fsevents_path_identity(root)
+    let p = fsevents_path_identity(path)
+    if p == r_id { return r.clone() }
+    if r_id != "" && p.starts_with("$r_id/") { return "$r${p[r_id.len()..p.len()]}" }
+    path.clone()
+}
+
+fn item_change_flags() -> u32 {
+    FLAG_ITEM_CREATED | FLAG_ITEM_REMOVED | FLAG_ITEM_INODE_META_MOD | FLAG_ITEM_RENAMED | FLAG_ITEM_MODIFIED | FLAG_ITEM_FINDER_INFO_MOD | FLAG_ITEM_CHANGE_OWNER | FLAG_ITEM_XATTR_MOD | FLAG_ITEM_CLONED
+}
+
+fn event_path_is_dir(e: RawFsevent, path: str) -> bool needs { std.sys.Fs } {
+    if (e.flags & FLAG_ITEM_IS_DIR) != 0 { return true }
+    if (e.flags & FLAG_ITEM_IS_FILE) != 0 { return false }
+    host_path_is_dir(path)
+}
+
+/// True when a file directly under `root` changed, or a direct child of `root` was removed/renamed.
+fn event_changes_root_listing(root: str, e: RawFsevent) -> bool needs { std.sys.Fs } {
+    let r = fsevents_path_identity(root)
+    let p = normalize_event_path(root, e.path)
+    if p == "" || p == r { return false }
+    if (e.flags & (FLAG_ITEM_REMOVED | FLAG_ITEM_RENAMED)) != 0 { return parent_dir(p) == r }
+    if event_path_is_dir(e, p) { return false }
+    parent_dir(p) == r
+}
+
 pub fn fsevents_dirs_to_rescan(root: str, events: Vec<RawFsevent>, stream_flags: u32) -> Vec<str> needs { std.sys.Fs } {
     let dirs: Vec<str> = []
+    let r = fsevents_path_identity(root)
+    let root_listing = false
     for e in events {
         if (e.flags & FLAG_HISTORY_DONE) != 0 { continue }
         let p = normalize_event_path(root, e.path)
         if p == "" { continue }
+        if event_changes_root_listing(root, e) { root_listing = true }
         if (e.flags & FLAG_ITEM_REMOVED) != 0 {
             dirs.push(parent_dir(p))
             continue
         }
-        if (e.flags & (FLAG_ITEM_CREATED | FLAG_ITEM_MODIFIED | FLAG_ITEM_INODE_META_MOD | FLAG_ITEM_RENAMED)) != 0 {
-            let is_dir = (e.flags & FLAG_ITEM_IS_DIR) != 0 || host_path_is_dir(p)
-            dirs.push(if is_dir { p.clone() } else { parent_dir(p) })
+        if (e.flags & item_change_flags()) != 0 {
+            dirs.push(if event_path_is_dir(e, p) { p.clone() } else { parent_dir(p) })
         } else if (stream_flags & FLAG_MUST_SCAN_SUBDIRS) != 0 {
             dirs.push(p)
         }
     }
-    collapse_scan_dirs(root, dirs)
+    let has_child = false
+    for d in dirs {
+        let p = fsevents_path_identity(d)
+        if p != r && under_root(p, r) { has_child = true }
+    }
+    let narrowed: Vec<str> = []
+    for d in dirs {
+        let p = fsevents_path_identity(d)
+        if p == r && has_child && !root_listing { continue }
+        narrowed.push(d.clone())
+    }
+    collapse_scan_dirs(root, narrowed)
 }
 
 fn normalize_event_path(root: str, path: str) -> str {
