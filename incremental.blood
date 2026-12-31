@@ -113,6 +113,7 @@ fn try_incremental(
     if bundle.snap.fsevents_persistent == .Some(false) { return .Err("VolumeFSEventsNotPersistent") }
     let since = bundle.snap.fsevents_last_id ?? 0
     let collect = fsevents_collect_backend(cfg.backend, [scan_root.clone()], since)
+    if collect.native_error { return .Err("fsevents_error") }
     if collect.unsupported { return .Err("FSEventsUnavailable") }
     if !collect.volume_persistent { return .Err("VolumeFSEventsNotPersistent") }
     if bundle.snap.fsevents_uuid is .Some(want) && want != collect.volume_uuid && collect.volume_uuid != "" {
@@ -258,8 +259,11 @@ pub fn snapshot_fsevents_fields(
         .Err(_) => ""
     }
     let persistent = volume_fsevents_persistent(root)
-    let collect = fsevents_collect_backend(backend, [root.clone()], last_id)
-    let id = if collect.last_id > last_id { collect.last_id } else { last_id }
+    let cur = match fsevents_current_event_id() {
+        .Ok(v) => v
+        .Err(_) => last_id
+    }
+    let id = if cur > last_id { cur } else { last_id }
     (.Some(id), if uuid == "" { .None } else { .Some(uuid) }, .Some(persistent))
 }
 

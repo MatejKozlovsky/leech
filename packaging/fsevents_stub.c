@@ -6,7 +6,14 @@
 enum {
     LEECH_FSE_OK = 0,
     LEECH_FSE_UNSUPPORTED = 1,
+    LEECH_FSE_ERR = 2,
 };
+
+int leech_fsevents_current_event_id(uint64_t *out_id) {
+    if (!out_id) return LEECH_FSE_ERR;
+    *out_id = 0;
+    return LEECH_FSE_UNSUPPORTED;
+}
 
 int leech_fsevents_volume_uuid(const char *path, char out_uuid[37]) {
     (void)path;
@@ -31,7 +38,6 @@ int leech_fsevents_collect(
     size_t max_events,
     size_t *out_event_count) {
     (void)root;
-    (void)since_id;
     (void)out_paths;
     (void)out_paths_cap;
     (void)out_path_lens;

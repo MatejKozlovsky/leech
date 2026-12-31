@@ -1,6 +1,7 @@
 // macOS FSEvents collector for Leech incremental scans.
 #import <CoreServices/CoreServices.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
 #include <sys/param.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -13,6 +14,12 @@ enum {
     LEECH_FSE_UNSUPPORTED = 1,
     LEECH_FSE_ERR = 2,
 };
+
+int leech_fsevents_current_event_id(uint64_t *out_id) {
+    if (!out_id) return LEECH_FSE_ERR;
+    *out_id = FSEventsGetCurrentEventId();
+    return LEECH_FSE_OK;
+}
 
 int leech_fsevents_volume_uuid(const char *path, char out_uuid[37]) {
     struct stat st;
@@ -56,7 +63,7 @@ typedef struct {
     uint32_t *path_lens;
     size_t max_events;
     size_t count;
-    int done;
+    volatile int done;
 } CollectCtx;
 
 static void fse_callback(
@@ -68,6 +75,7 @@ static void fse_callback(
     const FSEventStreamEventId ids[]) {
     (void)stream;
     CollectCtx *ctx = (CollectCtx *)info;
+    if (!ctx) return;
     char **cpaths = (char **)paths;
     for (size_t i = 0; i < num; i++) {
         ctx->aggregate_flags |= flags[i];
@@ -76,10 +84,11 @@ static void fse_callback(
             ctx->done = 1;
             continue;
         }
-        if (!cpaths[i] || ctx->count >= ctx->max_events) continue;
+        if (!cpaths || !cpaths[i] || ctx->count >= ctx->max_events || !ctx->paths || !ctx->path_lens) continue;
         size_t off = 0;
-        for (size_t j = 0; j < ctx->count; j++) off += ctx->path_lens[j] + 1;
+        for (size_t j = 0; j < ctx->count; j++) off += (size_t)ctx->path_lens[j] + 1;
         size_t len = strlen(cpaths[i]);
+        if (len > UINT32_MAX - 1) continue;
         if (off + len + 1 > ctx->paths_cap) continue;
         memcpy(ctx->paths + off, cpaths[i], len + 1);
         ctx->path_lens[ctx->count] = (uint32_t)len;
@@ -99,9 +108,13 @@ int leech_fsevents_collect(
     size_t *out_event_count) {
     if (!root || !out_last_id || !out_flags || !out_paths || !out_path_lens || !out_event_count)
         return LEECH_FSE_ERR;
+    if (root[0] == '\0' || out_paths_cap == 0 || max_events == 0) return LEECH_FSE_ERR;
+    if (max_events > 8192) return LEECH_FSE_ERR;
+
     *out_event_count = 0;
     *out_flags = 0;
     *out_last_id = since_id;
+    out_paths[0] = '\0';
 
     CFStringRef path = CFStringCreateWithCString(kCFAllocatorDefault, root, kCFStringEncodingUTF8);
     if (!path) return LEECH_FSE_ERR;
@@ -133,8 +146,15 @@ int leech_fsevents_collect(
     CFRelease(arr);
     if (!stream) return LEECH_FSE_ERR;
 
-    FSEventStreamScheduleWithRunLoop(stream, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
+    dispatch_queue_t queue = dispatch_queue_create("com.github.cyriltovena.leech.fsevents", DISPATCH_QUEUE_SERIAL);
+    if (!queue) {
+        FSEventStreamInvalidate(stream);
+        FSEventStreamRelease(stream);
+        return LEECH_FSE_ERR;
+    }
+    FSEventStreamSetDispatchQueue(stream, queue);
     if (!FSEventStreamStart(stream)) {
+        dispatch_release(queue);
         FSEventStreamInvalidate(stream);
         FSEventStreamRelease(stream);
         return LEECH_FSE_ERR;
@@ -142,12 +162,13 @@ int leech_fsevents_collect(
 
     const CFTimeInterval deadline = CFAbsoluteTimeGetCurrent() + 30.0;
     while (!ctx.done && CFAbsoluteTimeGetCurrent() < deadline) {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+        usleep(50 * 1000);
     }
 
     FSEventStreamStop(stream);
     FSEventStreamInvalidate(stream);
     FSEventStreamRelease(stream);
+    dispatch_release(queue);
 
     *out_last_id = ctx.last_id;
     *out_flags = ctx.aggregate_flags;
