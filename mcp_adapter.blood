@@ -49,7 +49,9 @@ pub fn run_mcp(args: [str]) -> u8 needs { std.sys.Stdio, std.os.Libc, Folder, Vo
             .Ok(t) => t
             .Err(problem) => { std.sys.Stdio.eprintln("leech mcp: $problem"); return 1 }
         }
-        return run_mcp_http(launch, token)
+        return run_mcp_http(move launch, move token) catch {
+            mcp.Error { message, .. } => { std.sys.Stdio.eprintln("leech mcp: $message"); 1 }
+        }
     }
     try {
         let catalog = build_catalog(launch)?
@@ -337,7 +339,7 @@ fn run_changes_since(mut state: McpState, args: ChangesSinceArgs, now: u32) -> m
     state.cache = cache
     match res {
         .Ok(acq) => {
-            let after = snapshot_from_disk(acq.disk, acq.scan_ms)
+            let (after, _) = snapshot_from_disk(acq.disk, acq.scan_ms)
             let report = ChangesReport {
                 from_cache: acq.from_cache,
                 scanned_at_unix: acq.scanned_at_unix,
@@ -408,20 +410,24 @@ fn run_list_local_snapshots(tm: TmutilBackend, args: ListLocalSnapshotsArgs) -> 
 }
 
 fn run_delete_snapshot(mut state: McpState, args: DeleteSnapshotArgs, now: u32) -> mcp.Tool.Result needs { Volume, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.FsSys, std.sys.Env } {
-    if !state.launch.allow_snapshot_delete { return mcp.Tool.Result.error("snapshot delete not enabled") }
     let backup = plan_store_copy(state.plans)
-    match apply_cleanup(
+    match delete_local_snapshot(
         state.launch,
         move state.plans,
+        args.date,
         args.plan_id,
         args.confirm,
-        false,
         now,
         state.tm,
     ) {
         .Ok((out, store)) => {
             state.plans = store
-            tool_json_summary(out.clone(), "Snapshot delete via plan ${out.plan_id}")
+            let summary = if out.ok {
+                "Deleted snapshot ${out.date}: free ${size_text(out.free_before)} -> ${size_text(out.free_after)}"
+            } else {
+                "Snapshot delete failed: ${out.message}"
+            }
+            tool_json_summary(out.clone(), summary)
         }
         .Err(problem) => {
             state.plans = backup
@@ -504,7 +510,7 @@ pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
             ))
             tools.push(tool_destructive(
                 "delete_local_snapshot",
-                "Delete one com.apple.TimeMachine local snapshot via plan.",
+                "Delete one com.apple.TimeMachine local snapshot after plan_cleanup (date + plan_id + confirm).",
                 mcp.Schema.parse(
                     r#"{"type":"object","properties":{"date":{"type":"string"},"plan_id":{"type":"string"},"confirm":{"type":"string"}},"required":["date","plan_id","confirm"]}"#,
                 )?,

@@ -58,28 +58,31 @@ fn ip_to_v4(host: str, port: u16) -> Result<(u32, u16), str> {
     .Ok((addr, port))
 }
 
-pub fn http_handle_one(
-    body: str,
-    auth_header: Option<str>,
-    token: str,
-    mut session: mcp.Session,
-    move state: McpState,
-) -> Result<str, str> needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
-    if !http_authorized(auth_header, token) { return .Err("unauthorized") }
-    let responses = drive_session(mut session, move state, body)?
-    let json = if responses.len() == 1 { responses[0].clone() } else { json_array(responses) }
-    return .Ok(json)
+/// One HTTP MCP server: shared session, scan cache, plan store, and snapshot index state.
+pub struct McpHttpServer {
+    token: str
+    session: mcp.Session
+    state: McpState
+}
+
+pub fn McpHttpServer.new(move launch: McpLaunch, move token: str) -> McpHttpServer fails { mcp.Error } {
+    let catalog = build_catalog(launch)?
+    let config = mcp.Session.Config.new("leech", MCP_VERSION.clone())
+    let session = mcp.Session.new(move config, move catalog)?
+    let state = McpState.new(launch)
+    return McpHttpServer { token, session, state }
 }
 
 pub fn drive_session(
     mut session: mcp.Session,
-    move state: McpState,
+    mut state: McpState,
     body: str,
 ) -> Result<Vec<str>, str> needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+    let now = seconds_now()
+    state.plans = prune_expired_plans(state.plans, now)
     let out: Vec<str> = []
-    if session.feed(body) is .Some(.CallTool(call)) {
-        let result = dispatch_tool(mut state, call)
-        let _ = session.reply_tool(call.id, move result)
+  if session.feed(body) is .Some(ev) {
+        handle_event(mut session, mut state, move ev)
     }
     for frame in session.take_outbound() {
         out.push(std.text.from_utf8_lossy(frame.bytes.view_of()))
@@ -88,7 +91,22 @@ pub fn drive_session(
     return .Ok(out)
 }
 
-pub fn run_mcp_http(launch: McpLaunch, token: str) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.FsSys, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+pub fn McpHttpServer.handle_post(move server: McpHttpServer, body: str) -> (Result<str, str>, McpHttpServer) needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+    let token = server.token.clone()
+    let mut_session = server.session
+    let mut_state = server.state
+    match drive_session(mut mut_session, mut mut_state, body) {
+        .Ok(responses) => {
+            let json = if responses.len() == 1 { responses[0].clone() } else { json_array(responses) }
+            return (.Ok(json), McpHttpServer { token, session: mut_session, state: mut_state })
+        }
+        .Err(problem) => {
+            return (.Err(problem), McpHttpServer { token, session: mut_session, state: mut_state })
+        }
+    }
+}
+
+pub fn run_mcp_http(move launch: McpLaunch, move token: str) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.FsSys, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { mcp.Error } {
     let bind = launch.http_bind ?? return 1
     let (addr, port) = match parse_http_bind(bind) {
         .Ok(v) => v
@@ -99,29 +117,50 @@ pub fn run_mcp_http(launch: McpLaunch, token: str) -> u8 needs { std.os.Libc, st
     }
     defer std.os.close_quiet(move listener)
     std.sys.Stdio.eprintln("leech mcp: HTTP listening on $bind (POST $MCP_HTTP_PATH)")
+    let loop_server = McpHttpServer.new(move launch, move token) catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("leech mcp: $message"); return 1 }
+    }
     while true {
         let client = std.os.accept(listener) catch {
             std.os.Errno { .. } => continue
         }
         defer std.os.close_quiet(move client)
-        match handle_http_connection(client, token, move launch.clone_for_http()) catch { mcp.Error { .. } => .Err("mcp") } {
-            .Err(_) => { continue }
-            .Ok(()) => {}
-        }
+        loop_server = handle_http_connection(client, move loop_server)
     }
     return 0
 }
 
-fn handle_http_connection(client: std.os.Fd, token: str, move launch: McpLaunch) -> Result<(), str> needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } fails { mcp.Error } {
-    let raw = read_http_request(client)?
-    let (method, path, auth, body) = parse_http_request(raw)?
-    if method != "POST" || path != MCP_HTTP_PATH { return send_http_error(client, 404, "not found") }
-    let catalog = build_catalog(launch)?
-    let config = mcp.Session.Config.new("leech", MCP_VERSION.clone())
-    let session = mcp.Session.new(move config, move catalog)?
-    let state = McpState.new(move launch)
-    let json = http_handle_one(body, auth, token, mut session, move state)?
-    send_http_json(client, json)
+fn handle_http_connection(client: std.os.Fd, move server: McpHttpServer) -> McpHttpServer needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+    let raw = match read_http_request(client) {
+        .Ok(v) => v
+        .Err(_) => return server
+    }
+    let (method, path, auth, body) = match parse_http_request(raw) {
+        .Ok(v) => v
+        .Err(_) => return server
+    }
+    if method != "POST" || path != MCP_HTTP_PATH {
+        let _ = send_http_error(client, 404, "not found")
+        return server
+    }
+    if !http_authorized(auth, server.token) {
+        let _ = send_http_error(client, 401, "unauthorized")
+        return server
+    }
+    let (result, updated) = McpHttpServer.handle_post(move server, body)
+    match result {
+        .Ok(json) => {
+            match send_http_json(client, json) {
+                .Ok(()) => ()
+                .Err(_) => ()
+            }
+            return updated
+        }
+        .Err(problem) => {
+            let _ = send_http_error(client, 400, problem)
+            return updated
+        }
+    }
 }
 
 fn read_http_request(fd: std.os.Fd) -> Result<str, str> needs { std.os.Libc } {
@@ -206,7 +245,7 @@ pub fn launchd_plist(launch: McpLaunch, leech_bin: str) -> str {
             args = "$args\n<string>--token-file</string>\n<string>$t</string>"
         }
     }
-    r#"<?xml version="1.0" encoding="UTF-8"?>
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>com.github.cyriltovena.leech.mcp</string>
@@ -214,4 +253,5 @@ pub fn launchd_plist(launch: McpLaunch, leech_bin: str) -> str {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
 </dict></plist>"#
+    xml
 }

@@ -100,3 +100,53 @@ test "HTTP bearer auth rejects missing and wrong tokens" {
     assert secrets_equal("secret", "secret")
     assert !secrets_equal("secret", "secree")
 }
+
+test "parse_tmutil_listlocalsnapshots ignores noise and classifies rows" {
+    let sample = "Snapshots for volume group containing disk /\ncom.apple.TimeMachine.2024-01-15-120000\ncom.apple.os.update-ABC\nSnapshots for disk /\n"
+    let rows = parse_tmutil_listlocalsnapshots(sample)
+    assert rows.len() == 2
+    assert rows[0].id.starts_with("com.apple.TimeMachine.")
+    assert rows[0].deletable
+    assert rows[1].kind == "os.update"
+    assert !rows[1].deletable
+}
+
+test "McpState plan store persists between plan_cleanup and apply_cleanup" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-http-plan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/junk")?
+        std.sys.Fs.write("$root/junk/a.txt", std.bytes.of_str("x"))?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let read = ReadRoots.new()
+        assert ReadRoots.add(mut read, root) is .Ok(_)
+        let write = WriteRoots.new()
+        assert WriteRoots.add(mut write, root) is .Ok(_)
+        let launch = McpLaunch {
+            read,
+            write,
+            state_dir,
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let mut_state = McpState.new(launch)
+        let now: u32 = 1_700_000_000
+        let items: Vec<str> = ["$root/junk"]
+        match plan_cleanup(mut_state.launch, move mut_state.plans, items, "trash", now, .Real) {
+            .Ok((plan, store)) => {
+                mut_state.plans = store
+                assert mut_state.plans.plans.len() == 1
+                match apply_cleanup(mut_state.launch, move mut_state.plans, plan.plan_id, plan.confirm_phrase, false, now, .Real) {
+                    .Ok((_, store2)) => { mut_state.plans = store2 }
+                    .Err(_) => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+        assert !(std.sys.Fs.exists("$root/junk/a.txt") ?? false)
+    }
+}

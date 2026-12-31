@@ -49,9 +49,9 @@ pub struct SnapshotRecord {
     pub cleanup_categories: Vec<SnapshotCategory>
 }
 
-pub fn snapshot_from_disk(d: Disk, scan_ms: u64) -> SnapshotRecord {
+pub fn snapshot_from_disk(move d: Disk, scan_ms: u64) -> (SnapshotRecord, Disk) {
     let (cleanup, trash) = menu_estimate_for_disk(d, 0)
-    SnapshotRecord {
+    let rec = SnapshotRecord {
         root: d.root.clone(),
         scanned_at_unix: d.now,
         scan_ms,
@@ -62,6 +62,7 @@ pub fn snapshot_from_disk(d: Disk, scan_ms: u64) -> SnapshotRecord {
         folders: collect_snapshot_folders(d, 0, 0),
         cleanup_categories: collect_snapshot_categories(d),
     }
+    (rec, d)
 }
 
 fn collect_snapshot_categories(d: Disk) -> Vec<SnapshotCategory> {
@@ -120,8 +121,38 @@ fn top_folders_by_bytes(d: Disk, cap: u64) -> Vec<SnapshotFolder> {
     rows
 }
 
-fn dir_entry_name(e: std.sys.DirEntry) -> str {
-    std.text.show(e).split("name: ")[1].split(",")[0].clone()
+const SNAPSHOT_INDEX_FILE: str = "snapshot-index.json"
+
+@derive(std.Json)
+struct SnapshotIndex { entries: Vec<SnapshotMeta> = [] }
+
+fn snapshot_index_path(state_dir: str) -> str {
+    "$state_dir/$SNAPSHOT_INDEX_FILE"
+}
+
+fn load_snapshot_index(state_dir: str) -> SnapshotIndex needs { std.sys.Fs } {
+    let path = snapshot_index_path(state_dir)
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return SnapshotIndex {} }
+    match try std.json.decode<SnapshotIndex>(std.text.from_utf8_lossy(raw)) {
+        .Ok(idx) => idx
+        .Err(_) => SnapshotIndex {}
+    }
+}
+
+fn save_snapshot_index(state_dir: str, idx: SnapshotIndex) -> Result<(), str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(snapshot_index_path(state_dir), std.bytes.of_str(std.json.encode(idx)))?
+    return .Ok(())
+}
+
+fn register_snapshot_in_index(state_dir: str, move meta: SnapshotMeta) -> Result<(), str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let idx = load_snapshot_index(state_dir)
+    let kept: Vec<SnapshotMeta> = []
+    for e in idx.entries {
+        if e.path != meta.path { kept.push(e.clone()) }
+    }
+    kept.push(move meta)
+    save_snapshot_index(state_dir, SnapshotIndex { entries: kept })?
+    return .Ok(())
 }
 
 pub fn save_snapshot(state_dir: str, snap: SnapshotRecord, read: ReadRoots) -> Result<str, str> needs { std.sys.Fs, std.os.Libc, std.sys.FsSys, std.sys.Env } fails { std.sys.IoError } {
@@ -132,23 +163,39 @@ pub fn save_snapshot(state_dir: str, snap: SnapshotRecord, read: ReadRoots) -> R
     let file = "$dir/${snap.scanned_at_unix}.json"
     let json = std.json.encode(snap)
     std.sys.Fs.write(file, std.bytes.of_str(json))?
-    prune_snapshots(dir)?
+  let meta = SnapshotMeta {
+        root: snap.root.clone(),
+        scanned_at_unix: snap.scanned_at_unix,
+        path: file.clone(),
+        total_bytes: snap.total_bytes,
+    }
+    register_snapshot_in_index(state_dir, move meta)?
+    prune_snapshots(state_dir, snap.root)?
     return .Ok(file)
 }
 
-pub fn prune_snapshots(dir: str) -> Result<(), str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .Ok(()) }
-    let files: Vec<str> = []
-    for e in entries {
-        let name = dir_entry_name(e)
-        if name.ends_with(".json") { files.push(name) }
+pub fn prune_snapshots(state_dir: str, root: str) -> Result<(), str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bucket = snapshot_bucket(root)
+    let idx = load_snapshot_index(state_dir)
+    let bucket_entries: Vec<SnapshotMeta> = []
+    let other: Vec<SnapshotMeta> = []
+    for e in idx.entries {
+        if e.path.starts_with("$state_dir/$bucket/") { bucket_entries.push(e.clone()) } else { other.push(e.clone()) }
     }
-    if files.len() <= MAX_SNAPSHOTS_PER_ROOT { return .Ok(()) }
-    files.sort_by { (a: str, b: str) -> Ordering => b.cmp(a) }
-    for i in MAX_SNAPSHOTS_PER_ROOT..files.len() {
-        let path = "$dir/${files[i]}"
-        let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+    if bucket_entries.len() <= MAX_SNAPSHOTS_PER_ROOT { return .Ok(()) }
+    bucket_entries.sort_by { (a: SnapshotMeta, b: SnapshotMeta) -> Ordering => b.scanned_at_unix.cmp(a.scanned_at_unix) }
+    let kept: Vec<SnapshotMeta> = []
+    for i in 0..bucket_entries.len() {
+        if i < MAX_SNAPSHOTS_PER_ROOT {
+            kept.push(bucket_entries[i].clone())
+        } else {
+            let _ = std.sys.Fs.remove(bucket_entries[i].path.clone()) catch { std.sys.IoError { .. } => () }
+        }
     }
+    let merged: Vec<SnapshotMeta> = []
+    for e in other { merged.push(e.clone()) }
+    for e in kept { merged.push(e.clone()) }
+    save_snapshot_index(state_dir, SnapshotIndex { entries: merged })?
     return .Ok(())
 }
 
@@ -162,29 +209,11 @@ pub fn load_snapshot_file(path: str) -> Result<SnapshotRecord, str> needs { std.
 }
 
 pub fn list_snapshot_files(state_dir: str, root_filter: Option<str>) -> Vec<SnapshotMeta> needs { std.sys.Fs } {
+    let idx = load_snapshot_index(state_dir)
     let metas: Vec<SnapshotMeta> = []
-    let buckets = std.sys.Fs.list(state_dir) catch { std.sys.IoError { .. } => return metas }
-    for be in buckets {
-        let bucket = dir_entry_name(be)
-        let dir = "$state_dir/$bucket"
-        let files = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
-        for fe in files {
-            let file = dir_entry_name(fe)
-            if !file.ends_with(".json") { continue }
-            let path = "$dir/$file"
-            match load_snapshot_file(path) catch { std.sys.IoError { .. } => .Err("io") } {
-                .Ok(snap) => {
-                    if root_filter is .Some(want) && snap.root != want { continue }
-                    metas.push(SnapshotMeta {
-                        root: snap.root.clone(),
-                        scanned_at_unix: snap.scanned_at_unix,
-                        path: path.clone(),
-                        total_bytes: snap.total_bytes,
-                    })
-                }
-                .Err(_) => {}
-            }
-        }
+    for e in idx.entries {
+        if root_filter is .Some(want) && e.root != want { continue }
+        metas.push(e.clone())
     }
     metas.sort_by { (a: SnapshotMeta, b: SnapshotMeta) -> Ordering => b.scanned_at_unix.cmp(a.scanned_at_unix) }
     metas

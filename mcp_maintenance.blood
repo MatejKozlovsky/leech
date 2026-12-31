@@ -49,10 +49,10 @@ pub fn tmutil_list(volume: str) -> Vec<LocalSnapshot> needs { std.sys.Process } 
     let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return [] }
     let code_ok = out.status is .Code { code: 0 }
     if !code_ok { return [] }
-    parse_tmutil_lines(out.stdout)
+    parse_tmutil_listlocalsnapshots(out.stdout)
 }
 
-fn parse_tmutil_lines(text: str) -> Vec<LocalSnapshot> {
+pub fn parse_tmutil_listlocalsnapshots(text: str) -> Vec<LocalSnapshot> {
     let rows: Vec<LocalSnapshot> = []
     for line in text.split("\n") {
         let t = line.trim()
@@ -382,6 +382,10 @@ pub fn apply_cleanup(
     let freed: u64 = 0
     let results: Vec<ApplyItemResult> = []
     for it in stored.plan.items {
+        if it.method == "snapshot" {
+            results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: "snapshot deletes use delete_local_snapshot", bytes: 0 })
+            continue
+        }
         if !item_unchanged(it) {
             results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: "size or mtime changed; aborted", bytes: it.bytes })
             continue
@@ -407,13 +411,78 @@ fn remove_plan_at(plans: Vec<StoredPlan>, skip: u64) -> Vec<StoredPlan> {
     kept
 }
 
-fn apply_plan_item(it: PlanItem, permanent: bool, tm: TmutilBackend) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if it.method == "snapshot" {
-        if it.snapshot_date is .Some(d) { return tmutil_delete_backend(tm, d.clone()) is .Ok(()) }
-        return false
-    }
+fn apply_plan_item(it: PlanItem, permanent: bool, _tm: TmutilBackend) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if it.method == "snapshot" { return false }
     if permanent { return remove_path(it.path.clone()) }
     trash_path(it.path.clone()) == ""
+}
+
+@derive(std.Json)
+pub struct DeleteSnapshotResult {
+    pub date: str
+    pub snapshot_id: str
+    pub plan_id: str
+    pub ok: bool
+    pub free_before: u64
+    pub free_after: u64
+    pub message: str
+}
+
+pub fn prune_expired_plans(store: PlanStore, now: u32) -> PlanStore {
+    let kept: Vec<StoredPlan> = []
+    for p in store.plans {
+        if p.plan.expires_at_unix >= now { kept.push(p.clone()) }
+    }
+    PlanStore { plans: kept }
+}
+
+pub fn delete_local_snapshot(
+    launch: McpLaunch,
+    move store: PlanStore,
+    date: str,
+    plan_id: str,
+    confirm: str,
+    now: u32,
+    tm: TmutilBackend,
+) -> Result<(DeleteSnapshotResult, PlanStore), str> needs { Volume, std.sys.Fs, std.sys.Process } {
+    if !launch.allow_snapshot_delete { return .Err("snapshot delete not enabled; start with --allow-snapshot-delete") }
+    if !launch.allow_delete { return .Err("delete tools are disabled; start with --allow-delete") }
+    if date.contains("os.update") { return .Err("refusing os.update snapshot") }
+    let idx = find_plan(store, plan_id) ?? return .Err("unknown plan_id")
+    let stored = store.plans[idx].clone()
+    if now > stored.plan.expires_at_unix { return .Err("plan expired") }
+    if confirm != stored.plan.confirm_phrase { return .Err("confirm phrase mismatch") }
+    let snapshot_item: Option<PlanItem> = .None
+    for it in stored.plan.items {
+        if it.method != "snapshot" { continue }
+        if it.snapshot_date is .Some(d) && d == date { snapshot_item = .Some(it.clone()) }
+        if it.path.contains(date) && snapshot_item is .None { snapshot_item = .Some(it.clone()) }
+    }
+    let item = snapshot_item ?? return .Err("plan does not include snapshot date $date")
+    if classify_snapshot_id(item.path) != .TimeMachine { return .Err("only com.apple.TimeMachine.* snapshots are deletable") }
+    let listed = tmutil_list_backend(tm, "/")
+    let found_in_tmutil = false
+    for s in listed {
+        if s.date == date || s.id == item.path { found_in_tmutil = true }
+    }
+    if !found_in_tmutil { return .Err("snapshot not found in tmutil listlocalsnapshots") }
+    let free_before = space_of("/").free
+    let del = tmutil_delete_backend(tm, date.clone())
+    let ok = del is .Ok(())
+    let free_after = space_of("/").free
+    let message = match del {
+        .Ok(()) => "tmutil deletelocalsnapshots succeeded"
+        .Err(problem) => problem
+    }
+    match append_audit(launch.state_dir, now, item.path.clone(), 0, ok) catch { std.sys.IoError { .. } => .Err("audit io") } {
+        .Ok(()) => {}
+        .Err(_) => {}
+    }
+    let plans = remove_plan_at(store.plans, idx)
+    return .Ok((
+        DeleteSnapshotResult { date: date.clone(), snapshot_id: item.path.clone(), plan_id: plan_id.clone(), ok, free_before, free_after, message },
+        PlanStore { plans },
+    ))
 }
 
 fn apply_message(ok: bool) -> str {

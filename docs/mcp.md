@@ -45,6 +45,7 @@ leech mcp --http 100.64.0.5:8765 --token-file ~/.config/leech/mcp.token \
 - Clients send `Authorization: Bearer <token>` on every `POST /mcp` request
 - Leech compares tokens in **constant time** and never logs the secret
 - Bind to your Tailscale interface (or `127.0.0.1`) as needed; same confinement flags as stdio
+- One HTTP listener process holds **one shared `McpState`**: scan cache, plan store (10-minute TTL), and the on-disk snapshot index stay alive across connections and `POST` requests. Plans created on one request are valid on later requests until they expire.
 
 **Register in Grok Bot (or any remote MCP client):**
 
@@ -141,3 +142,25 @@ Successful or attempted deletes append JSON lines to `$state_dir/audit.jsonl`:
 | `mcp_maintenance.blood` | Disk status, reclaim, plans, tmutil, audit |
 
 Build with Blood (`blood build` / `blood test`). The `leech` binary must be on `PATH` for MCP configs.
+
+### Headless MCP on Linux (CI / servers)
+
+The full GUI `leech` binary links UI materials on Linux. This repo ships `packaging/material_linux_stub.c` so `blood build` can link on headless VMs (liquid shaders register as no-ops). For a full desktop build with working liquid shots, use `nix develop` (see `flake.nix`) so WebGPU/Vulkan deps match Blood UI.
+
+**macOS GUI build (unchanged):**
+
+```sh
+blood build -o leech
+./leech mcp --http 127.0.0.1:8765 --token-file ~/.config/leech/mcp.token --automation-read-root "$HOME"
+```
+
+**Optional MCP-only package** (no `ui` / `transfusion` deps): copy `docs/mcp-headless-package.blood.template` to `package.blood`, add `mcp_entry.blood` from the template comments, refresh `package.lock`, then `blood build -o leech-mcp`.
+
+**HTTP smoke test** (after build):
+
+```sh
+chmod +x tools/mcp-http-e2e.sh
+LEECH_BIN=./leech tools/mcp-http-e2e.sh
+```
+
+The script writes a curl transcript (`initialize`, `tools/list`, `disk_status`, `scan_path`, `plan_cleanup`, `apply_cleanup` to trash on Linux).

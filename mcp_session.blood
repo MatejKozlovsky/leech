@@ -5,7 +5,6 @@ pub struct CachedScan {
     pub scan_root: str
     pub scanned_at: u32
     pub scan_ms: u64
-    pub disk: Disk
 }
 
 pub struct ScanCache { pub entries: Vec<CachedScan> = [] }
@@ -33,33 +32,38 @@ pub fn acquire_scan(
     }
     if !refresh {
         if find_cached_index(cache, resolved.clone()) is .Some(idx) {
-            let (hit, cache2) = take_cache_entry(move cache, idx)
-            let (disk, scope_opt) = disk_node_at(hit.disk, resolved)
+            let hit_root = cache.entries[idx].scan_root.clone()
+            let hit_at = cache.entries[idx].scanned_at
+            let hit_ms = cache.entries[idx].scan_ms
+            let (disk, scan_ms) = finish_scan_disk(hit_root.clone(), now)
+            let (disk, scope_opt) = disk_node_at(disk, resolved.clone())
             let scope = scope_opt ?? 0
+            let cache_out = store_cache(move cache, move CachedScan { scan_root: hit_root, scanned_at: hit_at, scan_ms: hit_ms })
             return (
                 .Ok(AcquiredScan {
                     disk,
                     scope,
-                    scanned_at_unix: hit.scanned_at,
-                    scan_ms: hit.scan_ms,
+                    scanned_at_unix: hit_at,
+                    scan_ms: scan_ms,
                     from_cache: true,
                     resolved_path: resolved,
                 }),
-                cache2,
+                cache_out,
             )
         }
     }
     let (disk, scan_ms) = finish_scan_disk(resolved.clone(), now)
-    let snap = snapshot_from_disk(disk, scan_ms)
+    let (snap, disk) = snapshot_from_disk(disk, scan_ms)
     let _ = save_snapshot(state_dir, snap, read) catch { std.sys.IoError { .. } => .Err("snapshot write failed") }
     let scan_root = disk.root.clone()
     let scanned_at = disk.now
-    let (cache_disk, _) = finish_scan_disk(resolved.clone(), now)
-    let cache_out = store_cache(move cache, move CachedScan { scan_root, scanned_at, scan_ms, disk: cache_disk })
+    let (disk, scope_opt) = disk_node_at(disk, resolved.clone())
+    let scope = scope_opt ?? 0
+    let cache_out = store_cache(move cache, move CachedScan { scan_root, scanned_at, scan_ms })
     return (
         .Ok(AcquiredScan {
             disk,
-            scope: 0,
+            scope,
             scanned_at_unix: now,
             scan_ms,
             from_cache: false,
@@ -83,19 +87,6 @@ fn find_cached_index(cache: ScanCache, path: str) -> Option<u64> {
         }
     }
     pick
-}
-
-fn take_cache_entry(move cache: ScanCache, idx: u64) -> (CachedScan, ScanCache) {
-    let entries = move cache.entries
-    let kept: Vec<CachedScan> = []
-    let taken_slot: Option<CachedScan> = .None
-    let i: u64 = 0
-    for e in move entries {
-        if i == idx { taken_slot = .Some(e) } else { kept.push(e) }
-        i += 1
-    }
-    let taken = taken_slot ?? CachedScan { scan_root: "", scanned_at: 0, scan_ms: 0, disk: Disk.new("/", 0) }
-    (taken, ScanCache { entries: kept })
 }
 
 fn store_cache(move cache: ScanCache, move entry: CachedScan) -> ScanCache {
