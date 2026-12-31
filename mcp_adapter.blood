@@ -111,10 +111,12 @@ pub fn dispatch_tool(mut state: McpState, call: mcp.Tool.Call) -> mcp.Tool.Resul
         }
     }
     if name == "list_snapshots" {
-        return match try call.decode<ListSnapshotsArgs>() {
-            .Ok(args) => run_list_snapshots(launch, args)
-            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        let args = ListSnapshotsArgs { path: .None }
+        match try call.decode<ListSnapshotsArgs>() {
+            .Ok(v) => { args = v }
+            .Err(_) => {}
         }
+        return run_list_snapshots(launch, args)
     }
     if name == "changes_since" {
         return match try call.decode<ChangesSinceArgs>() {
@@ -256,7 +258,13 @@ fn run_scan_path(mut state: McpState, args: ScanToolArgs, now: u32) -> mcp.Tool.
     state.cache = cache
     match res {
         .Ok(acq) => {
-            let (taken, cache2) = cache_take(move state.cache, acq.cache_key)
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scope = acq.scope
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let scan_ms = acq.scan_ms
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
             let entry = match taken {
                 .Ok(v) => v
                 .Err(problem) => {
@@ -265,9 +273,9 @@ fn run_scan_path(mut state: McpState, args: ScanToolArgs, now: u32) -> mcp.Tool.
                 }
             }
             state.cache = cache2
-            let env = ScanEnvelope { scanned_at_unix: acq.scanned_at_unix, from_cache: acq.from_cache, scan_ms: acq.scan_ms }
-            let report = summary_at_scope(entry.disk, acq.scope, acq.scan_ms, acq.scanned_at_unix, acq.from_cache, acq.resolved_path)
-            state.cache = cache_put(move state.cache, move entry, launch, now)
+            let env = ScanEnvelope { scanned_at_unix: scanned_at, from_cache, scan_ms }
+            let report = summary_at_scope(entry.disk, scope, scan_ms, scanned_at, from_cache, resolved_path.clone())
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path, move entry, launch, now)
             let out = ScanPathOut { report: report.clone(), scanned_at_unix: env.scanned_at_unix, from_cache: env.from_cache }
             tool_json_summary(out, summarize_scan(report, env))
         }
@@ -281,7 +289,11 @@ fn run_largest(mut state: McpState, args: LargestToolArgs, now: u32) -> mcp.Tool
     state.cache = cache
     match res {
         .Ok(acq) => {
-            let (taken, cache2) = cache_take(move state.cache, acq.cache_key)
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
             let entry = match taken {
                 .Ok(v) => v
                 .Err(problem) => {
@@ -299,9 +311,11 @@ fn run_largest(mut state: McpState, args: LargestToolArgs, now: u32) -> mcp.Tool
                 other => return mcp.Tool.Result.error("kind must be folders, files, or both (got $other)")
             }
             let rows = largest_entries(entry.disk, limit, folders, files, min_bytes)
-            state.cache = cache_put(move state.cache, move entry, launch, now)
-            let summary = "${rows.len()} largest entries under ${acq.resolved_path} (${if acq.from_cache { "cache" } else { "fresh" }})"
-            tool_json_summary(LargestOut { rows, scanned_at_unix: acq.scanned_at_unix, from_cache: acq.from_cache }, summary)
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path.clone(), move entry, launch, now)
+            tool_json_summary(
+                LargestOut { rows: rows.clone(), scanned_at_unix: scanned_at, from_cache },
+                summarize_entry_rows(rows, resolved_path, from_cache),
+            )
         }
         .Err(problem) => mcp.Tool.Result.error(problem)
     }
@@ -316,7 +330,11 @@ fn run_cleanup(mut state: McpState, args: CleanupToolArgs, now: u32) -> mcp.Tool
     state.cache = cache
     match res {
         .Ok(acq) => {
-            let (taken, cache2) = cache_take(move state.cache, acq.cache_key)
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
             let entry = match taken {
                 .Ok(v) => v
                 .Err(problem) => {
@@ -331,10 +349,10 @@ fn run_cleanup(mut state: McpState, args: CleanupToolArgs, now: u32) -> mcp.Tool
             let q = args.query ?? ""
             let f = Filters { size, age, categories, query: q.clone(), trees: args.include_worktrees ?? false }
             let rows = cleanup_candidates(mut entry.disk, f, args.include_worktrees ?? false)
-            state.cache = cache_put(move state.cache, move entry, launch, now)
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path.clone(), move entry, launch, now)
             tool_json_summary(
-                CleanupOut { rows: rows.clone(), scanned_at_unix: acq.scanned_at_unix, from_cache: acq.from_cache },
-                "${rows.len()} cleanup candidates under ${acq.resolved_path}",
+                CleanupOut { rows: rows.clone(), scanned_at_unix: scanned_at, from_cache },
+                summarize_cleanup_rows(rows, resolved_path, from_cache),
             )
         }
         .Err(problem) => mcp.Tool.Result.error(problem)
@@ -373,7 +391,12 @@ fn run_changes_since(mut state: McpState, args: ChangesSinceArgs, now: u32) -> m
     state.cache = cache
     match res {
         .Ok(acq) => {
-            let (taken, cache2) = cache_take(move state.cache, acq.cache_key)
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scan_ms = acq.scan_ms
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
             let entry = match taken {
                 .Ok(v) => v
                 .Err(problem) => {
@@ -382,12 +405,19 @@ fn run_changes_since(mut state: McpState, args: ChangesSinceArgs, now: u32) -> m
                 }
             }
             state.cache = cache2
-            let (after, disk) = snapshot_from_disk(entry.disk, acq.scan_ms)
-            entry.disk = disk
-            state.cache = cache_put(move state.cache, move entry, launch, now)
+            let (after, disk) = snapshot_from_disk(entry.disk, scan_ms)
+            let entry2 = CachedScan {
+                scan_root: entry.scan_root,
+                scanned_at: entry.scanned_at,
+                last_used: entry.last_used,
+                scan_ms: entry.scan_ms,
+                disk,
+                weight_bytes: entry.weight_bytes,
+            }
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path, move entry2, launch, now)
             let report = ChangesReport {
-                from_cache: acq.from_cache,
-                scanned_at_unix: acq.scanned_at_unix,
+                from_cache,
+                scanned_at_unix: scanned_at,
                 baseline_file: baseline.root.clone(),
                 ..diff_snapshots(baseline, after, args.limit ?? 20, args.min_delta_bytes ?? 1_048_576)
             }
@@ -401,7 +431,7 @@ fn run_disk_status(launch: McpLaunch, tm: TmutilBackend, args: DiskStatusArgs) -
     let path = args.path ?? ""
     let warn = args.warn_free_bytes ?? 10_737_418_240
     match disk_status(launch.read, path, warn, tm) {
-        .Ok(st) => tool_json_summary(st.clone(), "Disk ${st.status_level}: ${size_text(st.free_bytes)} free (${st.capacity_percent}% used)"),
+        .Ok(st) => tool_json_summary(st.clone(), summarize_disk_status(st)),
         .Err(problem) => mcp.Tool.Result.error(problem),
     }
 }
@@ -412,7 +442,13 @@ fn run_reclaim(mut state: McpState, args: ReclaimArgs, now: u32) -> mcp.Tool.Res
     state.cache = cache
     match res {
         .Ok(acq) => {
-            let (taken, cache2) = cache_take(move state.cache, acq.cache_key)
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let scan_ms = acq.scan_ms
+            let scope = acq.scope
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
             let entry = match taken {
                 .Ok(v) => v
                 .Err(problem) => {
@@ -421,21 +457,32 @@ fn run_reclaim(mut state: McpState, args: ReclaimArgs, now: u32) -> mcp.Tool.Res
                 }
             }
             state.cache = cache2
-            let est = reclaim_estimate(mut entry.disk, acq, state.tm, args.limit ?? 50)
-            state.cache = cache_put(move state.cache, move entry, launch, now)
-            tool_json_summary(est.clone(), "${est.rows.len()} reclaim opportunities ranked for ${est.path}")
+            let acq_info = AcquiredScan {
+                cache_key: cache_key.clone(),
+                held_disk: .None,
+                scope,
+                scanned_at_unix: scanned_at,
+                scan_ms,
+                from_cache,
+                resolved_path: resolved_path.clone(),
+            }
+            let est = reclaim_estimate(mut entry.disk, acq_info, state.tm, args.limit ?? 50)
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path, move entry, launch, now)
+            tool_json_summary(est.clone(), summarize_reclaim_rows(est.rows.clone(), est.path))
         }
         .Err(problem) => mcp.Tool.Result.error(problem)
     }
 }
 
-fn run_plan_cleanup(mut state: McpState, args: PlanCleanupArgs, now: u32) -> mcp.Tool.Result needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process } {
+fn run_plan_cleanup(mut state: McpState, args: PlanCleanupArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let method = args.method ?? "trash"
     let backup = plan_store_copy(state.plans)
-    match plan_cleanup(state.launch, move state.plans, args.items, method, now, state.tm) {
+    let (res, cache) = plan_cleanup(state.launch, move state.plans, move state.cache, args.items, method, now, state.tm)
+    state.cache = cache
+    match res {
         .Ok((plan, store)) => {
             state.plans = store
-            tool_json_summary(plan.clone(), "Plan ${plan.plan_id}: confirm \"${plan.confirm_phrase}\" within 10 minutes")
+            tool_json_summary(plan.clone(), summarize_plan(plan))
         }
         .Err(problem) => {
             state.plans = backup
@@ -444,12 +491,24 @@ fn run_plan_cleanup(mut state: McpState, args: PlanCleanupArgs, now: u32) -> mcp
     }
 }
 
-fn run_apply_cleanup(mut state: McpState, args: ApplyCleanupArgs, now: u32) -> mcp.Tool.Result needs { Volume, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.FsSys, std.sys.Env } {
+fn run_apply_cleanup(mut state: McpState, args: ApplyCleanupArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, Folder, Volume, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.FsSys, std.sys.Env, std.sys.Clock } {
     let permanent = args.method == .Some("delete")
     let backup = plan_store_copy(state.plans)
     match apply_cleanup(state.launch, move state.plans, args.plan_id, args.confirm, permanent, now, state.tm) {
         .Ok((out, store)) => {
             state.plans = store
+            let applied: u64 = 0
+            for it in out.items {
+                if it.ok { applied += 1 }
+            }
+            if applied == 0 && !out.items.is_empty() {
+                let why = ""
+                for it in out.items {
+                    if why != "" { why.push("; ") }
+                    why.push("${it.path}: ${it.message}")
+                }
+                return mcp.Tool.Result.error("cleanup applied nothing ($why)")
+            }
             tool_json_summary(out.clone(), "Applied plan ${out.plan_id}: freed ${size_text(out.freed_bytes)}")
         }
         .Err(problem) => {

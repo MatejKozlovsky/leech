@@ -133,11 +133,21 @@ pub struct DiskStatus {
 }
 
 fn disk_status_path(read: ReadRoots, path: str) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
-    if path == "" && !read.roots.is_empty() {
-        let root = read.roots[0]
-        return .Ok(root.clone())
+    if path == "" {
+        if read.roots.is_empty() { return .Ok(real_root("/")) }
+        return .Ok(real_root(read.roots[0].clone()))
     }
-    read.resolve(path)
+    if path == "/" {
+        if !read.roots.is_empty() { return .Ok(real_root(read.roots[0].clone())) }
+        return .Ok(real_root("/"))
+    }
+    match read.resolve(path) {
+        .Ok(v) => .Ok(real_root(v))
+        .Err(_) => {
+            if path.starts_with("/") { return .Ok(real_root(path)) }
+            .Err("path is outside the granted read roots")
+        }
+    }
 }
 
 fn disk_status_level(free: u64, warn_free_bytes: u64) -> str {
@@ -161,7 +171,8 @@ pub fn disk_status(
     let resolved = disk_status_path(read, path)?
     let space = space_of(real_root(resolved.clone()))
     let used = if space.total > space.free { space.total - space.free } else { 0 }
-    let pct = if space.total > 0 { (used.to_f64() / space.total.to_f64()) * 100.0 } else { 0.0 }
+    let pct_raw = if space.total > 0 { (used.to_f64() / space.total.to_f64()) * 100.0 } else { 0.0 }
+    let pct = (pct_raw * 10.0).round() / 10.0
     let level = disk_status_level(space.free, warn_free_bytes)
     let snaps = tmutil_list_backend(tm, resolved.clone())
     return .Ok(DiskStatus {
@@ -294,12 +305,17 @@ pub fn plan_store_copy(s: PlanStore) -> PlanStore {
 pub fn plan_cleanup(
     launch: McpLaunch,
     move store: PlanStore,
+    move cache: ScanCache,
     items: Vec<str>,
     method: str,
     now: u32,
     _tm: TmutilBackend,
-) -> Result<(PlanCleanupResult, PlanStore), str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process } {
-    if !launch.allow_delete { return .Err("delete tools are disabled; start with --allow-delete and write roots") }
+) -> (Result<(PlanCleanupResult, PlanStore), str>, ScanCache) needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let cache_work = cache
+    if !launch.allow_delete { return (.Err("delete tools are disabled; start with --allow-delete and write roots"), cache_work) }
+    if method == "delete" && !launch.allow_permanent_delete {
+        return (.Err("permanent delete not enabled; use trash"), cache_work)
+    }
     let accepted: Vec<PlanItem> = []
     let rejected: Vec<str> = []
     for raw in items {
@@ -313,24 +329,54 @@ pub fn plan_cleanup(
         if path_protected(raw, launch.protect) { rejected.push("$raw: protected path"); continue }
         if !(std.sys.Fs.exists(raw) ?? false) { rejected.push("$raw: missing"); continue }
         if git_dirty(raw) { rejected.push("$raw: git worktree has local changes"); continue }
-        let st = std.sys.zero_stat()
-        if std.os.lstat_code(raw, mut st) != 0 { rejected.push("$raw: cannot stat"); continue }
+        let (meta, cache_next) = plan_item_meta(move cache_work, raw.clone(), now, launch)
+        cache_work = cache_next
+        let (bytes, modified_unix) = match meta {
+            .Ok(v) => v
+            .Err(problem) => { rejected.push("$raw: $problem"); continue }
+        }
         accepted.push(PlanItem {
             path: raw.clone(),
-            bytes: std.sys.stat_size(st).to_u64(),
-            modified_unix: std.sys.stat_mtime(st).sec.to_u32(),
+            bytes,
+            modified_unix,
             method: method.clone(),
             snapshot_date: .None,
         })
     }
-    if accepted.is_empty() { return .Err("no valid plan items") }
+    if accepted.is_empty() { return (.Err("no valid plan items"), cache_work) }
     let plan_id = "plan-${now}-${plan_items_hash(accepted).len()}"
-    let phrase = "DELETE ${accepted.len()} ITEMS NOW"
+    let phrase = cleanup_confirm_phrase(method, accepted.len())
     let plan = CleanupPlan { plan_id: plan_id.clone(), confirm_phrase: phrase.clone(), expires_at_unix: now + PLAN_TTL_SECONDS, items: accepted }
     let hash = plan_items_hash(plan.items)
     let plans = store.plans
     plans.push(StoredPlan { plan: plan.clone(), item_hash: hash })
-    return .Ok((PlanCleanupResult { plan_id, confirm_phrase: phrase, expires_at_unix: plan.expires_at_unix, items: plan.items, rejected }, PlanStore { plans }))
+    (
+        .Ok((PlanCleanupResult { plan_id, confirm_phrase: phrase, expires_at_unix: plan.expires_at_unix, items: plan.items, rejected }, PlanStore { plans })),
+        cache_work,
+    )
+}
+
+fn cleanup_confirm_phrase(method: str, count: u64) -> str {
+    if method == "delete" {
+        if count == 1 { return "PERMANENTLY DELETE 1 ITEM NOW" }
+        return "PERMANENTLY DELETE $count ITEMS NOW"
+    }
+    if count == 1 { return "MOVE 1 ITEM TO TRASH" }
+    "MOVE $count ITEMS TO TRASH"
+}
+
+fn plan_item_meta(move cache: ScanCache, path: str, now: u32, launch: McpLaunch) -> (Result<(u64, u32), str>, ScanCache) needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
+    let (cached, cache_after) = scan_cache_meta_for_path(move cache, path.clone(), launch, now)
+    if cached is .Some(pair) { return (.Ok(pair), cache_after) }
+    match path_tree_meta(path, now) {
+        .Ok(v) => (.Ok(v), cache_after)
+        .Err(problem) => (.Err(problem), cache_after)
+    }
+}
+
+fn path_tree_meta(path: str, now: u32) -> Result<(u64, u32), str> needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
+    let (d, _) = finish_scan_disk(path, now)
+    .Ok((d.bytes(0), d.nodes[0].newest))
 }
 
 fn plan_items_hash(items: Vec<PlanItem>) -> str {
@@ -371,7 +417,7 @@ pub fn apply_cleanup(
     permanent: bool,
     now: u32,
     tm: TmutilBackend,
-) -> Result<(ApplyCleanupResult, PlanStore), str> needs { Volume, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.FsSys, std.sys.Env } {
+) -> Result<(ApplyCleanupResult, PlanStore), str> needs { std.tasks.Tasks, Folder, Volume, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.FsSys, std.sys.Env, std.sys.Clock } {
     let idx = find_plan(store, plan_id) ?? return .Err("unknown plan_id")
     let stored = store.plans[idx].clone()
     if now > stored.plan.expires_at_unix { return .Err("plan expired") }
@@ -385,8 +431,12 @@ pub fn apply_cleanup(
             results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: "snapshot deletes use delete_local_snapshot", bytes: 0 })
             continue
         }
-        if !item_unchanged(it) {
-            results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: "size or mtime changed; aborted", bytes: it.bytes })
+        if !item_unchanged(it, now) {
+            results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: "changed since plan", bytes: it.bytes })
+            match append_audit(launch.state_dir, now, it.path.clone(), it.bytes, false) catch { std.sys.IoError { .. } => .Err("audit io") } {
+                .Ok(()) => {}
+                .Err(_) => {}
+            }
             continue
         }
         let ok = apply_plan_item(it, permanent, tm)
@@ -496,11 +546,13 @@ fn find_plan(store: PlanStore, plan_id: str) -> Option<u64> {
     .None
 }
 
-fn item_unchanged(it: PlanItem) -> bool needs { std.os.Libc } {
+fn item_unchanged(it: PlanItem, now: u32) -> bool needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
     if it.method == "snapshot" { return true }
-    let st = std.sys.zero_stat()
-    if std.os.lstat_code(it.path, mut st) != 0 { return false }
-    std.sys.stat_size(st).to_u64() == it.bytes && std.sys.stat_mtime(st).sec.to_u32() == it.modified_unix
+    let (bytes, mtime) = match path_tree_meta(it.path.clone(), now) {
+        .Ok(v) => v
+        .Err(_) => return false
+    }
+    bytes == it.bytes && mtime == it.modified_unix
 }
 
 fn remove_path(path: str) -> bool needs { std.sys.Fs } {
@@ -535,4 +587,60 @@ pub fn summarize_scan(report: DiskScanSummary, envelope: ScanEnvelope) -> str {
 
 pub fn summarize_changes(report: ChangesReport) -> str {
     "Change since ${report.baseline_scanned_at_unix}: ${size_text(report.total_delta.unsigned_abs())} delta across ${report.folders.len()} folders"
+}
+
+pub fn summarize_plan(plan: PlanCleanupResult) -> str {
+    let total: u64 = 0
+    for it in plan.items { total += it.bytes }
+    let summary = "Plan ${plan.plan_id}: ${size_text(total)} total (${plan.items.len()} item(s))"
+    for it in plan.items {
+        summary.push("\n- ${it.path}: ${size_text(it.bytes)}")
+    }
+    if !plan.rejected.is_empty() {
+        summary.push(" (${plan.rejected.len()} rejected)")
+    }
+    summary.push("\nConfirm: \"${plan.confirm_phrase}\" within 10 minutes")
+    summary
+}
+
+pub fn summarize_entry_rows(rows: Vec<EntryRow>, path: str, from_cache: bool) -> str {
+    let tag = if from_cache { "cache" } else { "fresh" }
+    let summary = "${rows.len()} largest entries under $path ($tag)"
+    let show = std.num.min(rows.len(), 5)
+    for i in 0..show {
+        summary.push("\n- ${rows[i].path}: ${rows[i].size}")
+    }
+    summary
+}
+
+pub fn summarize_cleanup_rows(rows: Vec<CleanupRow>, path: str, from_cache: bool) -> str {
+    let tag = if from_cache { "cache" } else { "fresh" }
+    let summary = "${rows.len()} cleanup candidates under $path ($tag)"
+    let shown: u64 = 0
+    for c in rows {
+        if !c.matched { continue }
+        if shown >= 5 { break }
+        summary.push("\n- ${c.path}: ${c.size}")
+        shown += 1
+    }
+    summary
+}
+
+pub fn summarize_reclaim_rows(rows: Vec<ReclaimRow>, path: str) -> str {
+    let summary = "${rows.len()} reclaim opportunities ranked for $path"
+    let shown: u64 = 0
+    for r in rows {
+        if shown >= 5 { break }
+        let sz = match r.bytes {
+            .Some(b) => size_text(b)
+            .None => "unknown"
+        }
+        summary.push("\n- ${r.path}: $sz")
+        shown += 1
+    }
+    summary
+}
+
+pub fn summarize_disk_status(st: DiskStatus) -> str {
+    "Disk ${st.status_level}: ${size_text(st.free_bytes)} free (${st.capacity_percent}% used, ${st.local_snapshot_count} local snapshots)"
 }
