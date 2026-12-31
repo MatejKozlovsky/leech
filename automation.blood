@@ -54,11 +54,13 @@ pub struct McpLaunch {
     pub cache_ttl_secs: u32 = DEFAULT_MCP_CACHE_TTL_SECS
     pub cache_max_entries: u64 = DEFAULT_MCP_CACHE_MAX_ENTRIES
     pub cache_max_bytes: u64 = DEFAULT_MCP_CACHE_MAX_BYTES
+    pub plan_ttl_secs: u32 = DEFAULT_MCP_PLAN_TTL_SECS
 }
 
 pub const DEFAULT_MCP_CACHE_TTL_SECS: u32 = 900
 pub const DEFAULT_MCP_CACHE_MAX_ENTRIES: u64 = 16
 pub const DEFAULT_MCP_CACHE_MAX_BYTES: u64 = 8_000_000_000
+pub const DEFAULT_MCP_PLAN_TTL_SECS: u32 = 1800
 
 pub fn McpLaunch.clone_for_http(l: McpLaunch) -> McpLaunch {
     let read_roots: Vec<str> = []
@@ -81,6 +83,7 @@ pub fn McpLaunch.clone_for_http(l: McpLaunch) -> McpLaunch {
         cache_ttl_secs: l.cache_ttl_secs,
         cache_max_entries: l.cache_max_entries,
         cache_max_bytes: l.cache_max_bytes,
+        plan_ttl_secs: l.plan_ttl_secs,
     }
 }
 
@@ -110,6 +113,7 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
     let cache_ttl_slot: u32 = DEFAULT_MCP_CACHE_TTL_SECS
     let cache_max_entries_slot: u64 = DEFAULT_MCP_CACHE_MAX_ENTRIES
     let cache_max_bytes_slot: u64 = DEFAULT_MCP_CACHE_MAX_BYTES
+    let plan_ttl_slot: u32 = DEFAULT_MCP_PLAN_TTL_SECS
     let i: u64 = 0
     while i < args.len() {
         let flag = args[i]
@@ -186,6 +190,15 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
             i += 1
             continue
         }
+        if flag == "--plan-ttl" {
+            if i + 1 >= args.len() { return .Err("missing value for --plan-ttl") }
+            i += 1
+            let secs = std.num.parse_u64(args[i]) ?? return .Err("invalid --plan-ttl (seconds)")
+            if secs == 0 || secs > 4_294_967_295 { return .Err("invalid --plan-ttl") }
+            plan_ttl_slot = secs.to_u32()
+            i += 1
+            continue
+        }
         return .Err("unknown flag: $flag")
     }
     if allow_permanent_delete_flag && !allow_delete_flag { return .Err("--allow-permanent-delete requires --allow-delete") }
@@ -205,6 +218,7 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
         cache_ttl_secs: cache_ttl_slot,
         cache_max_entries: cache_max_entries_slot,
         cache_max_bytes: cache_max_bytes_slot,
+        plan_ttl_secs: plan_ttl_slot,
     })
 }
 
@@ -377,49 +391,45 @@ pub struct EntryRow {
     pub directory: bool
 }
 
-/// Largest files or immediate child folders under a finished `Disk` at `scope` (0 = scan root).
-pub fn largest_entries(d: Disk, scope: u32, limit: u64, folders: bool, files: bool, min_bytes: u64) -> Vec<EntryRow> {
+/// Largest folders/files under a finished `Disk` at `scope` (0 = scan root).
+/// `depth` is how many directory levels below `scope` to include (default 1 = direct children).
+pub fn largest_entries(d: Disk, scope: u32, limit: u64, folders: bool, files: bool, min_bytes: u64, depth: u64) -> Vec<EntryRow> {
     let cap = std.num.max(limit, 1)
     let root = scope
+    let levels = if depth == 0 { 1 } else { depth }
     let best: Vec<EntryRow> = []
-    if folders && files { collect_largest(d, root, cap, min_bytes, mut best, true, true) }
-    else if folders { collect_child_folders(d, root, cap, min_bytes, mut best) }
-    else if files { collect_largest_files(d, root, cap, min_bytes, mut best) }
+    if folders { collect_folders_within_depth(d, root, levels, cap, min_bytes, mut best) }
+    if files { collect_files_within_depth(d, root, levels, cap, min_bytes, mut best) }
     best.sort_by { (a: EntryRow, b: EntryRow) -> Ordering => b.bytes.cmp(a.bytes) }
     if best.len() > cap { best.truncate(cap) }
     best
 }
 
-fn collect_child_folders(d: Disk, node: u32, cap: u64, min_bytes: u64, mut out: Vec<EntryRow>) {
+fn collect_folders_within_depth(d: Disk, node: u32, depth_left: u64, cap: u64, min_bytes: u64, mut out: Vec<EntryRow>) {
+    if depth_left == 0 { return }
     let child = d.nodes[node.to_u64()].first
     while child != NONE {
         if d.is_dir(child) {
             let bytes = d.bytes(child)
             if bytes >= min_bytes { push_row(d, child, mut out, cap) }
+            if depth_left > 1 { collect_folders_within_depth(d, child, depth_left - 1, cap, min_bytes, mut out) }
         }
         child = d.nodes[child.to_u64()].next
     }
 }
 
-fn collect_largest_files(d: Disk, root: u32, cap: u64, min_bytes: u64, mut out: Vec<EntryRow>) {
-    let pending: Vec<u32> = [root]
-    while !pending.is_empty() {
-        let n = pending.pop() ?? NONE
-        let bytes = d.bytes(n)
-        if bytes < min_bytes { continue }
-        if d.is_dir(n) {
-            let child = d.nodes[n.to_u64()].first
-            while child != NONE {
-                if d.bytes(child) >= min_bytes { pending.push(child) }
-                child = d.nodes[child.to_u64()].next
-            }
-        } else { push_row(d, n, mut out, cap) }
+fn collect_files_within_depth(d: Disk, node: u32, depth_left: u64, cap: u64, min_bytes: u64, mut out: Vec<EntryRow>) {
+    if depth_left == 0 { return }
+    let child = d.nodes[node.to_u64()].first
+    while child != NONE {
+        if d.is_dir(child) {
+            if depth_left > 1 { collect_files_within_depth(d, child, depth_left - 1, cap, min_bytes, mut out) }
+        } else {
+            let bytes = d.bytes(child)
+            if bytes >= min_bytes { push_row(d, child, mut out, cap) }
+        }
+        child = d.nodes[child.to_u64()].next
     }
-}
-
-fn collect_largest(d: Disk, node: u32, cap: u64, min_bytes: u64, mut out: Vec<EntryRow>, folders: bool, files: bool) {
-    if folders { collect_child_folders(d, node, cap, min_bytes, mut out) }
-    if files { collect_largest_files(d, node, cap, min_bytes, mut out) }
 }
 
 fn push_row(d: Disk, node: u32, mut out: Vec<EntryRow>, cap: u64) {

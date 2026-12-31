@@ -177,6 +177,7 @@ priv struct LargestToolArgs {
     path: str
     limit: Option<u64> = .None
     kind: Option<str> = .None
+    depth: Option<u64> = .None
     min_bytes: Option<u64> = .None
     refresh: Option<bool> = .None
 }
@@ -305,13 +306,14 @@ fn run_largest(mut state: McpState, args: LargestToolArgs, now: u32) -> mcp.Tool
             state.cache = cache2
             let limit = args.limit ?? 20
             let min_bytes = args.min_bytes ?? 1_000_000
-            let (folders, files) = match args.kind ?? "both" {
+            let (folders, files) = match args.kind ?? "folders" {
                 "folders" => (true, false)
                 "files" => (false, true)
                 "both" => (true, true)
                 other => return mcp.Tool.Result.error("kind must be folders, files, or both (got $other)")
             }
-            let rows = largest_entries(entry.disk, scope, limit, folders, files, min_bytes)
+            let depth = args.depth ?? 1
+            let rows = largest_entries(entry.disk, scope, limit, folders, files, min_bytes, depth)
             state.cache = checkin_scan(move state.cache, cache_key, resolved_path.clone(), move entry, launch, now)
             tool_json_summary(
                 LargestOut { rows: rows.clone(), scanned_at_unix: scanned_at, from_cache },
@@ -432,9 +434,8 @@ fn run_changes_since(mut state: McpState, args: ChangesSinceArgs, now: u32) -> m
 }
 
 fn run_disk_status(launch: McpLaunch, tm: TmutilBackend, args: DiskStatusArgs) -> mcp.Tool.Result needs { Volume, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
-    let path = args.path ?? ""
     let warn = args.warn_free_bytes ?? 10_737_418_240
-    match disk_status(launch.read, path, warn, tm) {
+    match disk_status(launch.read, args.path, warn, tm) {
         .Ok(st) => tool_json_summary(st.clone(), summarize_disk_status(st)),
         .Err(problem) => mcp.Tool.Result.error(problem),
     }
@@ -513,7 +514,8 @@ fn run_apply_cleanup(mut state: McpState, args: ApplyCleanupArgs, now: u32) -> m
                 }
                 return mcp.Tool.Result.error("cleanup applied nothing ($why)")
             }
-            tool_json_summary(out.clone(), "Applied plan ${out.plan_id}: freed ${size_text(out.freed_bytes)}")
+            let trash_method = !permanent
+            tool_json_summary(out.clone(), summarize_apply_cleanup(out, trash_method))
         }
         .Err(problem) => {
             state.plans = backup
@@ -579,7 +581,7 @@ pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
         r#"{"type":"object","properties":{"path":{"type":"string"},"refresh":{"type":"boolean"}},"required":["path"]}"#,
     )?
     let largest_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["folders","files","both"]},"min_bytes":{"type":"integer","minimum":0},"refresh":{"type":"boolean"}},"required":["path"]}"#,
+        r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["folders","files","both"]},"depth":{"type":"integer","minimum":1},"min_bytes":{"type":"integer","minimum":0},"refresh":{"type":"boolean"}},"required":["path"]}"#,
     )?
     let cleanup_schema = mcp.Schema.parse(
         r#"{"type":"object","properties":{"path":{"type":"string"},"min_size_tier":{"type":"integer","minimum":0,"maximum":4},"min_age_tier":{"type":"integer","minimum":0,"maximum":4},"categories":{"type":"array","items":{"type":"string"}},"query":{"type":"string"},"include_worktrees":{"type":"boolean"},"refresh":{"type":"boolean"}},"required":["path"]}"#,

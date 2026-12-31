@@ -117,13 +117,77 @@ test "HTTP bearer auth rejects missing and wrong tokens" {
 }
 
 test "parse_tmutil_listlocalsnapshots ignores noise and classifies rows" {
-    let sample = "Snapshots for volume group containing disk /\ncom.apple.TimeMachine.2024-01-15-120000\ncom.apple.os.update-ABC\nSnapshots for disk /\n"
+    let sample = "Snapshots for volume group containing disk /\ncom.apple.TimeMachine.2024-01-15-120000.local\ncom.apple.os.update-ABC\nSnapshots for disk /\n"
     let rows = parse_tmutil_listlocalsnapshots(sample)
     assert rows.len() == 2
-    assert rows[0].id.starts_with("com.apple.TimeMachine.")
-    assert rows[0].deletable
-    assert rows[1].kind == "os.update"
-    assert !rows[1].deletable
+    let mut_tm: Option<LocalSnapshot> = .None
+    let mut_upd: Option<LocalSnapshot> = .None
+    for r in rows {
+        if r.kind == "timemachine" { mut_tm = .Some(r.clone()) }
+        if r.kind == "os.update" { mut_upd = .Some(r.clone()) }
+    }
+    let tm = mut_tm ?? { assert false; return }
+    let upd = mut_upd ?? { assert false; return }
+    assert tm.deletable
+    assert tm.date == "2024-01-15T12:00:00"
+    assert !upd.deletable
+}
+
+test "plan_cleanup exposes stable items_digest and plan expiry message" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-plan-digest")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.write("$root/x.bin", std.bytes.Bytes.zeroed(1000).into_vec())?
+        let write = WriteRoots.new()
+        assert WriteRoots.add(mut write, root) is .Ok(_)
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write,
+            state_dir: "$root/state",
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+            plan_ttl_secs: 60,
+        }
+        let path = "$root/x.bin"
+        let now: u32 = 1_800_000_000
+        let (r1, s1) = plan_cleanup(launch, PlanStore { plans: [] }, ScanCache {}, [path.clone()], "trash", now, .Real)
+        let (plan1, store1) = match r1 {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert plan1.items_digest != ""
+        let (r2, _) = plan_cleanup(launch, move store1, ScanCache {}, [path], "trash", now, .Real)
+        let (plan2, store2) = match r2 {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert plan1.items_digest == plan2.items_digest
+        match apply_cleanup(launch, move store2, plan1.plan_id, plan1.confirm_phrase, false, now + 120, .Real) {
+            .Err(msg) => assert msg == PLAN_EXPIRED_MSG
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "largest_entries kind both at depth 1 does not duplicate folder file sizes" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-largest-depth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.write("$root/sub/only.o", std.bytes.Bytes.zeroed(2_000_000).into_vec())?
+        let (d, _) = finish_scan_disk(root, 1_900_000_000)
+        let scope = 0
+        let rows = largest_entries(d, scope, 10, true, true, 1, 1)
+        let paths: Set<str> = Set.new()
+        for r in rows {
+            assert paths.insert(r.path.clone())
+        }
+        assert rows.len() == 1
+    }
 }
 
 test "scan cache avoids a second filesystem scan" {
@@ -408,7 +472,7 @@ test "largest_entries on cached subpath lists only that subtree" {
                     .Ok(v) => v
                     .Err(_) => { assert false; return }
                 }
-                let rows = largest_entries(entry.disk, scope, 10, true, false, 1)
+                let rows = largest_entries(entry.disk, scope, 10, true, false, 1, 1)
                 assert rows.len() >= 1
                 assert rows[0].path.contains("ccache")
                 for row in rows {

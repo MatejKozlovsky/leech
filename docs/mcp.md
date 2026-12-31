@@ -45,7 +45,7 @@ leech mcp --http 100.64.0.5:8765 --token-file ~/.config/leech/mcp.token \
 - Clients send `Authorization: Bearer <token>` on every `POST /mcp` request
 - Leech compares tokens in **constant time** and never logs the secret
 - Bind to your Tailscale interface (or `127.0.0.1`) as needed; same confinement flags as stdio
-- One HTTP listener process holds **one shared `McpState`**: in-process scan cache (full `Disk` trees), plan store (10-minute TTL), and the on-disk snapshot index stay alive across connections and `POST` requests. Plans created on one request are valid on later requests until they expire.
+- One HTTP listener process holds **one shared `McpState`**: in-process scan cache (full `Disk` trees), plan store (`--plan-ttl`, default **1800** seconds / 30 minutes), and the on-disk snapshot index stay alive across connections and `POST` requests. Plans created on one request are valid on later requests until they expire.
 
 **Scan cache (stdio and HTTP):**
 
@@ -57,8 +57,10 @@ leech mcp --http 100.64.0.5:8765 --token-file ~/.config/leech/mcp.token \
 Example:
 
 ```sh
-leech mcp --headless --automation-read-root "$HOME" --cache-ttl 900 --cache-max-entries 8
+leech mcp --headless --automation-read-root "$HOME" --cache-ttl 900 --cache-max-entries 8 --plan-ttl 1800
 ```
+
+**Human-readable sizes** in tool summaries use **decimal** KB/MB/GB (1000-based), not 1024-based KiB/MiB/GiB.
 
 **Register in Grok Bot (or any remote MCP client):**
 
@@ -84,12 +86,12 @@ Save to `~/Library/LaunchAgents/com.github.cyriltovena.leech.mcp.plist`, then `l
 | --- | --- |
 | `agent_folders` | Granted read/write roots and maintenance flags |
 | `scan_path` | Scan `path`; optional `refresh` bypasses in-process cache |
-| `largest_entries` | Largest folders/files under `path` |
+| `largest_entries` | Largest entries under `path`; default `kind: "folders"` and `depth: 1` (direct children). Use `kind: "both"` and `depth` when you need files deeper in the tree. |
 | `cleanup_candidates` | Rebuildable caches and similar paths |
 | `volume_space` | Free/total bytes on the volume for `path` |
 | `list_snapshots` | Persisted JSON scan snapshots under `--state-dir` |
 | `changes_since` | Diff current scan vs a stored snapshot (`since`: `last`, unix time, or `24h`) |
-| `disk_status` | Volume capacity, swap note, local Time Machine snapshot count |
+| `disk_status` | Volume capacity for the requested path (echoed as `requested_path` with `mount_point` and `volume_label`), swap note, local snapshot count |
 | `reclaim_estimate` | Ranked reclaim opportunities |
 | `list_local_snapshots` | tmutil local snapshot names (macOS; empty list elsewhere) |
 
@@ -101,8 +103,8 @@ Scan-related tools return `scanned_at_unix` and `from_cache`. Persisted snapshot
 
 | Tool | Flags | Purpose |
 | --- | --- | --- |
-| `plan_cleanup` | `--allow-delete`, write roots | Validate paths; mint `plan_id` + confirm phrase (10 min TTL) |
-| `apply_cleanup` | same | Trash or delete after exact confirm phrase; `mtime`/size re-check |
+| `plan_cleanup` | `--allow-delete`, write roots | Validate paths; mint `plan_id`, `confirm_phrase`, `items_digest`, and `expires_at_unix` (`--plan-ttl`, default 30 min) |
+| `apply_cleanup` | same | Trash or delete after exact confirm phrase; returns `moved_bytes` (planned size applied) and `freed_bytes` (actual `df` delta). Trash summaries note that space frees only after emptying Trash. |
 | `delete_local_snapshot` | `--allow-delete` and `--allow-snapshot-delete` | Delete one `com.apple.TimeMachine.*` snapshot via plan |
 
 Destructive tools set `destructiveHint: true`. `apply_cleanup` and `delete_local_snapshot` expect approval cards in clients such as Grok Bot.
@@ -114,7 +116,7 @@ Structured results use `structuredContent` plus a short **human summary** string
 Successful or attempted deletes append JSON lines to `$state_dir/audit.jsonl`:
 
 ```json
-{"ts":1735660800,"path":"/path/removed","bytes":12345,"ok":true}
+{"ts":1735660800,"path":"/path/removed","moved_bytes":12345,"freed_bytes":0,"ok":true}
 ```
 
 ## Client configuration

@@ -223,6 +223,12 @@ p_disk = server(["--automation-read-root", READ_HOME])
 err, text, st = rpc(p_disk, "disk_status", {"path": "/"})
 if err:
     fail(f"disk_status /: {text}")
+if st.get("requested_path") != "/":
+    fail(f"disk_status requested_path: {st.get('requested_path')!r}")
+if not st.get("mount_point"):
+    fail(f"disk_status mount_point missing: {st!r}")
+if not st.get("volume_label"):
+    fail(f"disk_status volume_label missing: {st!r}")
 if not re.search(r"\d+(\.\d)?% used", text) and "local snapshots" not in text.lower():
     if "snapshot" not in text.lower():
         fail(f"disk_status summary missing rounded % or snapshots: {text!r}")
@@ -287,6 +293,8 @@ if not err or "permanent delete not enabled" not in text:
 err, text, st = rpc(p_g, "plan_cleanup", {"method": "trash", "items": [f"{T}/a/b"]})
 if err:
     fail(f"7d plan dir: {text}")
+if not st.get("items_digest"):
+    fail(f"7d items_digest missing: {st!r}")
 items = st.get("items") or []
 if not items or items[0].get("bytes", 0) < 5_000_000:
     fail(f"7d dir size: {items}")
@@ -297,11 +305,13 @@ plan_id = st.get("plan_id")
 err, text, _ = rpc(p_g, "apply_cleanup", {"plan_id": plan_id, "confirm": "WRONG"})
 if not err or "confirm phrase mismatch" not in text:
     fail(f"7d wrong confirm: {text!r}")
-err, text, _ = rpc(p_g, "apply_cleanup", {"plan_id": plan_id, "confirm": phrase})
+err, text, st_apply = rpc(p_g, "apply_cleanup", {"plan_id": plan_id, "confirm": phrase})
 if err:
     fail(f"7d apply: {text}")
-if "freed" not in text.lower() and "5" not in text:
-    fail(f"7d freed text: {text!r}")
+if "Trash" not in text and "trash" not in text.lower():
+    fail(f"7d apply should mention Trash: {text!r}")
+if st_apply.get("moved_bytes", 0) < 5_000_000:
+    fail(f"7d moved_bytes: {st_apply!r}")
 if os.path.exists(f"{T}/a/b"):
     fail("7d dir should be gone")
 audit = pathlib.Path(f"{STATE}/gated/audit.jsonl")
@@ -309,6 +319,8 @@ if audit.exists():
     body = audit.read_text()
     if "ok\":true" not in body.replace(" ", ""):
         fail(f"7d audit: {body!r}")
+    if "moved_bytes" not in body:
+        fail(f"7d audit missing moved_bytes: {body!r}")
 err, text, _ = rpc(p_g, "apply_cleanup", {"plan_id": plan_id, "confirm": phrase})
 if not err or "unknown plan_id" not in text:
     fail(f"7d replay plan: {text!r}")
