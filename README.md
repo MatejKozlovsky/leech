@@ -70,6 +70,16 @@ The Linux scan lists the Nix store, Cargo registry and Git downloads, Flatpak in
 
 For local development with Blood 0.0.25 already installed, run `nix develop`, then `blood pkg fetch` and `blood test`.
 
+## AI agents (MCP)
+
+Leech can run as a **read-only** MCP server so agents can scan granted folders, list large paths, and read cleanup **estimates** (no deletion). Start it with:
+
+```sh
+leech mcp --headless --automation-read-root "$HOME"
+```
+
+See [docs/mcp.md](docs/mcp.md) and the example [.mcp.json](.mcp.json) for tool shapes and Cursor or Claude Desktop configuration.
+
 To smoke-test the packaged renderer without a desktop session, run:
 
 ```sh

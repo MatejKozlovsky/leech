@@ -1,0 +1,229 @@
+/// Model Context Protocol adapter for Leech (`leech mcp`).
+namespace leech
+
+priv fn read_only_annotations() -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations { read_only_hint: .Some(true), destructive_hint: .Some(false), open_world_hint: .Some(false) }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PathArgs { path: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScanArgs { path: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LargestArgs {
+    path: str
+    limit: Option<u64> = .None
+    kind: Option<str> = .None
+    min_bytes: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CleanupArgs {
+    path: str
+    min_size_tier: Option<u64> = .None
+    min_age_tier: Option<u64> = .None
+    categories: Option<Vec<str>> = .None
+    query: Option<str> = .None
+    include_worktrees: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct VolumeArgs { path: str }
+
+pub fn run_mcp(args: [str]) -> u8 needs { std.sys.Stdio, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+    let roots = match ReadRoots.parse_mcp_flags(args) {
+        .Ok(r) => r
+        .Err(problem) => { std.sys.Stdio.eprintln("leech mcp: $problem"); return 1 }
+    }
+    try {
+        let catalog = build_catalog()?
+        let config = mcp.Session.Config.new("leech", MCP_VERSION.clone())
+        let session = mcp.Session.new(move config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        let state = McpState { roots }
+        while runner.next(mut session)? is .Some(event) {
+            handle_event(mut session, mut state, move event)
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("leech mcp: $message"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("leech mcp: $message"); 1 }
+    }
+}
+
+priv struct McpState { roots: ReadRoots }
+
+fn handle_event(mut session: mcp.Session, mut state: McpState, move event: mcp.Event) needs { std.sys.Stdio, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+    match move event {
+        .CallTool(call) => {
+            let out = dispatch_tool(state.roots, call)
+            let _ = session.reply_tool(call.id, move out)
+        }
+        _ => ()
+    }
+}
+
+fn dispatch_tool(roots: ReadRoots, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+    let name = call.name
+    if name == "agent_folders" {
+        return match try call.decode<AgentFoldersArgs>() {
+            .Ok(_) => tool_json(agent_folders(roots))
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "scan_path" {
+        return match try call.decode<ScanArgs>() {
+            .Ok(args) => run_scan(roots, args.path)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "largest_entries" {
+        return match try call.decode<LargestArgs>() {
+            .Ok(args) => run_largest(roots, args)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "cleanup_candidates" {
+        return match try call.decode<CleanupArgs>() {
+            .Ok(args) => run_cleanup(roots, args)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "volume_space" {
+        return match try call.decode<VolumeArgs>() {
+            .Ok(args) => run_volume(roots, args.path)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    mcp.Tool.Result.error("unknown tool: $name")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct AgentFoldersArgs {}
+
+fn run_scan(roots: ReadRoots, path: str) -> mcp.Tool.Result needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+    let scan_path = match roots.resolve(path) {
+        .Ok(p) => p
+        .Err(problem) => return mcp.Tool.Result.error(problem)
+    }
+    let report = scan_disk(scan_path, seconds_now())
+    tool_json(report)
+}
+
+fn run_largest(roots: ReadRoots, args: LargestArgs) -> mcp.Tool.Result needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+    let scan_path = match roots.resolve(args.path) {
+        .Ok(p) => p
+        .Err(problem) => return mcp.Tool.Result.error(problem)
+    }
+    let limit = args.limit ?? 20
+    let min_bytes = args.min_bytes ?? 1_000_000
+    let (folders, files) = match args.kind ?? "both" {
+        "folders" => (true, false)
+        "files" => (false, true)
+        "both" => (true, true)
+        other => return mcp.Tool.Result.error("kind must be folders, files, or both (got $other)")
+    }
+    let d = finish_scan(scan_path)
+    let rows = largest_entries(d, limit, folders, files, min_bytes)
+    tool_json(rows)
+}
+
+fn run_cleanup(roots: ReadRoots, args: CleanupArgs) -> mcp.Tool.Result needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+    let scan_path = match roots.resolve(args.path) {
+        .Ok(p) => p
+        .Err(problem) => return mcp.Tool.Result.error(problem)
+    }
+    let size = clamp_tier(args.min_size_tier ?? 0, MIN_BYTES.len())
+    let age = clamp_tier(args.min_age_tier ?? 0, AGES.len())
+    let categories = if args.categories is .Some(list) { kind_mask(list) } else { 0 }
+    let query = args.query ?? ""
+    let f = Filters { size, age, categories, query: query.clone(), trees: args.include_worktrees ?? false }
+    let d = finish_scan(scan_path)
+    let rows = cleanup_candidates(mut d, f, args.include_worktrees ?? false)
+    tool_json(rows)
+}
+
+fn run_volume(roots: ReadRoots, path: str) -> mcp.Tool.Result needs { std.os.Libc, Volume, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let _ = match roots.resolve(path) {
+        .Ok(p) => p
+        .Err(problem) => return mcp.Tool.Result.error(problem)
+    }
+    tool_json(volume_report(path))
+}
+
+fn clamp_tier(tier: u64, count: u64) -> u64 { if tier >= count { count - 1 } else { tier } }
+
+fn finish_scan(root: str) -> Disk needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
+    let scan_root = real_root(root)
+    let d = Disk.new(scan_root, seconds_now())
+    let scan = Scan.new()
+    scan.linux_environment()
+    defer (move scan).close()
+    scope {
+        let reader = fork { scan.run(scan_root) }
+        while scan.merge_into(mut d, 1_000_000_000) { let _ = try { std.tasks.sleep(std.time.millis(2))? } catch { std.tasks.Cancelled { .. } => break } }
+        reader.join_ok()
+    }
+    d.finish()
+    d
+}
+
+fn tool_json<T: std.Json>(value: T) -> mcp.Tool.Result {
+    match try mcp.Tool.Result.structured(value) {
+        .Ok(r) => r
+        .Err(e) => mcp.Tool.Result.error(e.message)
+    }
+}
+
+fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let path_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?
+    let scan_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?
+    let largest_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["folders","files","both"]},"min_bytes":{"type":"integer","minimum":0}},"required":["path"]}"#,
+    )?
+    let cleanup_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string"},"min_size_tier":{"type":"integer","minimum":0,"maximum":4},"min_age_tier":{"type":"integer","minimum":0,"maximum":4},"categories":{"type":"array","items":{"type":"string"}},"query":{"type":"string"},"include_worktrees":{"type":"boolean"}},"required":["path"]}"#,
+    )?
+    let empty = mcp.Schema.empty_object()
+    let tools: Vec<mcp.Tool> = [
+        mcp.Tool.with_annotations(
+            mcp.Tool.with_title(mcp.Tool.new("agent_folders", "Granted read roots for this session.", move empty), "Agent folders"),
+            read_only_annotations(),
+        ),
+        mcp.Tool.with_annotations(
+            mcp.Tool.with_title(mcp.Tool.new("scan_path", "Scan a folder: totals, skipped and denied counts, cleanup estimate.", move scan_schema), "Scan path"),
+            read_only_annotations(),
+        ),
+        mcp.Tool.with_annotations(
+            mcp.Tool.with_title(
+                mcp.Tool.new("largest_entries", "Largest child folders and files under a scan path.", move largest_schema),
+                "Largest entries",
+            ),
+            read_only_annotations(),
+        ),
+        mcp.Tool.with_annotations(
+            mcp.Tool.with_title(
+                mcp.Tool.new(
+                    "cleanup_candidates",
+                    "Rebuildable caches, build outputs, worktrees and similar paths (read-only; does not delete).",
+                    move cleanup_schema,
+                ),
+                "Cleanup candidates",
+            ),
+            read_only_annotations(),
+        ),
+        mcp.Tool.with_annotations(
+            mcp.Tool.with_title(mcp.Tool.new("volume_space", "Free and total space for the volume containing a path.", move path_schema), "Volume space"),
+            read_only_annotations(),
+        ),
+    ]
+    mcp.Catalog.new(tools: move tools)?
+}

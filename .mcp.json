@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "leech": {
+      "command": "leech",
+      "args": [
+        "mcp",
+        "--headless",
+        "--automation-read-root",
+        "/path/to/scan"
+      ]
+    }
+  }
+}

@@ -1,0 +1,75 @@
+/// Tests for MCP confinement and protocol wiring.
+namespace leech
+
+test "automation roots reject paths outside the grant" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let dir = std.r#test.TempDir.with_prefix("leech-mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/inside")?
+        let roots = ReadRoots.new()
+        assert ReadRoots.add(mut roots, "$root/inside") is .Ok(_)
+        assert ReadRoots.allows(roots, "$root/inside")
+        assert !ReadRoots.allows(roots, "$root/outside")
+        assert !ReadRoots.allows(roots, "/etc")
+        assert !ReadRoots.allows(ReadRoots.new(), root)
+    }
+}
+
+test "automation roots reject dotdot in the path" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let dir = std.r#test.TempDir.with_prefix("leech-mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let roots = ReadRoots.new()
+        assert ReadRoots.add(mut roots, root) is .Ok(_)
+        assert ReadRoots.resolve(roots, "$root/../..") is .Err(_)
+    }
+}
+
+test "MCP demo transcript lines for initialize and tools/list" {
+    let catalog = build_mcp_catalog()?
+    let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"demo","version":"1"}}}"#
+    let _ = session.feed(init)
+    let lines = std.bytes.Bytes.new()
+    for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())); lines.push_str("\n") }
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())); lines.push_str("\n") }
+    let text = lines.into_str_lossy()
+    assert text.contains("serverInfo") || text.contains("protocolVersion")
+    assert text.contains("agent_folders")
+}
+
+test "MCP session accepts initialize and tools/list" {
+    let catalog = build_mcp_catalog()?
+    let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#
+    let _ = session.feed(init)
+    let boot = session.take_outbound()
+    assert !boot.is_empty()
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
+    let _ = session.feed(list)
+    let replies = session.take_outbound()
+    assert !replies.is_empty()
+}
+
+test "scan_disk reports a small fixture tree" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.write("$root/hello.txt", Vec.filled<u8>(50_000, 1))?
+        let report = scan_disk(root, 1)
+        assert report.files >= 1 && report.total_bytes >= 50_000
+    }
+}
+
+priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let schema = mcp.Schema.empty_object()
+    mcp.Catalog.new(tools: [
+        mcp.Tool.new("agent_folders", "Roots.", move schema),
+    ])?
+}
