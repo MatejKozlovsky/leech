@@ -32,11 +32,12 @@ shareable extern service FseventsNative {
         since_id: u64,
         mut last_id: FseventsOutU64,
         mut flags: FseventsOutU32,
-        mut paths: [u8],
+        @ptr mut paths: [u8],
         paths_cap: u64,
-        mut lens: [u32],
+        @ptr mut lens: [u32],
         max_events: u64,
         mut event_count: FseventsOutU64,
+        @ptr mut event_flags: [u32],
     ) -> i32 = "leech_fsevents_collect"
 }
 
@@ -132,6 +133,7 @@ pub fn fsevents_collect_backend(backend: FseventsBackend, roots: Vec<str>, since
     let persistent = volume_fsevents_persistent(scan_root)
     let paths_buf = std.bytes.Bytes.zeroed(PATH_BUF)
     let lens_buf: buf<u32> = std.buf.filled<u32>(MAX_FSEVENTS, 0)
+    let eflags_buf: buf<u32> = std.buf.filled<u32>(MAX_FSEVENTS, 0)
     let last_out = FseventsOutU64 { value: since_id }
     let flags_out = FseventsOutU32 { value: 0 }
     let count_out = FseventsOutU64 { value: 0 }
@@ -140,7 +142,8 @@ pub fn fsevents_collect_backend(backend: FseventsBackend, roots: Vec<str>, since
     } }
     let paths_slice: [u8] = paths_buf.slice_mut(0, PATH_BUF)
     let lens_slice: [u32] = std.buf.slice_mut<u32>(mut lens_buf, 0, MAX_FSEVENTS)
-    let rc = FseventsNative.collect(c_root, since_id, mut last_out, mut flags_out, mut paths_slice, PATH_BUF, mut lens_slice, MAX_FSEVENTS, mut count_out)
+    let eflags_slice: [u32] = std.buf.slice_mut<u32>(mut eflags_buf, 0, MAX_FSEVENTS)
+    let rc = FseventsNative.collect(c_root, since_id, mut last_out, mut flags_out, mut paths_slice, PATH_BUF, mut lens_slice, MAX_FSEVENTS, mut count_out, mut eflags_slice)
     if rc != 0 {
         return FseventsCollect {
             events: [],
@@ -156,7 +159,7 @@ pub fn fsevents_collect_backend(backend: FseventsBackend, roots: Vec<str>, since
     let count = count_out.value
     let last_id = last_out.value
     let flags = flags_out.value
-    let parsed = decode_event_paths(paths_slice, lens_slice, count)
+    let parsed = decode_event_paths(paths_slice, lens_slice, eflags_slice, count)
     FseventsCollect { events: parsed, stream_flags: flags, last_id, volume_uuid: vol_uuid, volume_persistent: persistent, unsupported: false, native_error: false, error_detail: .None }
 }
 
@@ -166,14 +169,14 @@ fn aggregate_flags(events: Vec<RawFsevent>) -> u32 {
     flags | FLAG_HISTORY_DONE
 }
 
-fn decode_event_paths(buf: [u8], lens: [u32], count: u64) -> Vec<RawFsevent> {
+fn decode_event_paths(buf: [u8], lens: [u32], eflags: [u32], count: u64) -> Vec<RawFsevent> {
     let rows: Vec<RawFsevent> = []
     let off: u64 = 0
     for i in 0..count {
         let len = lens[i].to_u64()
         let slice = buf[off..off + len]
         off += len + 1
-        rows.push(RawFsevent { path: std.text.from_utf8_lossy(slice), flags: 0 })
+        rows.push(RawFsevent { path: std.text.from_utf8_lossy(slice), flags: eflags[i] })
     }
     rows
 }

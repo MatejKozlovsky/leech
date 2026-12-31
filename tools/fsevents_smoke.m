@@ -31,7 +31,8 @@ extern int leech_fsevents_collect(
     uint64_t out_paths_cap,
     uint32_t *out_path_lens,
     uint64_t max_events,
-    uint64_t *out_event_count);
+    uint64_t *out_event_count,
+    uint32_t *out_event_flags);
 
 static const size_t PATH_BUF = 4 * 1024 * 1024;
 static const size_t MAX_EVENTS = 8192;
@@ -66,6 +67,7 @@ int main(int argc, char **argv) {
 
     char *paths = calloc(1, PATH_BUF);
     uint32_t *lens = calloc(MAX_EVENTS, sizeof(uint32_t));
+    uint32_t *eflags = calloc(MAX_EVENTS, sizeof(uint32_t));
     if (!paths || !lens) {
         fprintf(stderr, "allocation failed\n");
         free(paths);
@@ -77,7 +79,7 @@ int main(int argc, char **argv) {
     uint64_t last_id = since;
     uint32_t flags = 0;
     uint64_t count = 0;
-    int rc = leech_fsevents_collect(root, since, &last_id, &flags, paths, PATH_BUF, lens, MAX_EVENTS, &count);
+    int rc = leech_fsevents_collect(root, since, &last_id, &flags, paths, PATH_BUF, lens, MAX_EVENTS, &count, eflags);
     printf("collect rc=%d last_id=%llu flags=0x%x count=%zu\n",
            rc, (unsigned long long)last_id, flags, (size_t)count);
     if (rc != LEECH_FSE_OK) {
@@ -89,7 +91,7 @@ int main(int argc, char **argv) {
     size_t off = 0;
     for (size_t i = 0; i < count && i < 5; i++) {
         uint32_t len = lens[i];
-        printf("  event[%zu] len=%u path=%.*s\n", i, len, (int)len, paths + off);
+        printf("  event[%zu] len=%u flags=0x%x path=%.*s\n", i, len, eflags[i], (int)len, paths + off);
         off += (size_t)len + 1;
     }
     if (count > 5) printf("  ... (%zu total)\n", (size_t)count);

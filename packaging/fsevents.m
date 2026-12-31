@@ -61,6 +61,7 @@ typedef struct {
     char *paths;
     size_t paths_cap;
     uint32_t *path_lens;
+    uint32_t *event_flags;
     size_t max_events;
     size_t count;
     volatile int done;
@@ -92,6 +93,7 @@ static void fse_callback(
         if (off + len + 1 > ctx->paths_cap) continue;
         memcpy(ctx->paths + off, cpaths[i], len + 1);
         ctx->path_lens[ctx->count] = (uint32_t)len;
+        if (ctx->event_flags) ctx->event_flags[ctx->count] = flags[i];
         ctx->count++;
     }
 }
@@ -105,7 +107,8 @@ int leech_fsevents_collect(
     uint64_t out_paths_cap,
     uint32_t *out_path_lens,
     uint64_t max_events,
-    uint64_t *out_event_count) {
+    uint64_t *out_event_count,
+    uint32_t *out_event_flags) {
     if (!root || !out_last_id || !out_flags || !out_paths || !out_path_lens || !out_event_count)
         return LEECH_FSE_ERR;
     if (root[0] == '\0' || out_paths_cap == 0 || max_events == 0) return LEECH_FSE_ERR;
@@ -129,6 +132,7 @@ int leech_fsevents_collect(
         .paths = out_paths,
         .paths_cap = (size_t)out_paths_cap,
         .path_lens = out_path_lens,
+        .event_flags = out_event_flags,
         .max_events = (size_t)max_events,
         .count = 0,
         .done = 0,

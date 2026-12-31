@@ -36,12 +36,14 @@ int leech_fsevents_collect(
     uint64_t out_paths_cap,
     uint32_t *out_path_lens,
     uint64_t max_events,
-    uint64_t *out_event_count) {
+    uint64_t *out_event_count,
+    uint32_t *out_event_flags) {
     (void)root;
     (void)out_paths;
     (void)out_paths_cap;
     (void)out_path_lens;
     (void)max_events;
+    (void)out_event_flags;
     if (out_last_id) *out_last_id = since_id;
     if (out_flags) *out_flags = 0;
     if (out_event_count) *out_event_count = 0;
