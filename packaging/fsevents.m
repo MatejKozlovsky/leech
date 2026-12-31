@@ -1,8 +1,9 @@
 // macOS FSEvents collector for Leech incremental scans.
 #import <CoreServices/CoreServices.h>
-#import <sys/stat.h>
-#include <dirent.h>
-#include <limits.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <sys/param.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,9 +37,8 @@ static int fs_supports_persistent(const char *path) {
     struct statfs sfs;
     if (statfs(path, &sfs) != 0) return 0;
     if ((sfs.f_flags & MNT_LOCAL) == 0) return 0;
-    const char *fst = sfs.f_fstypename;
-    if (!fst) return 0;
-    return strcmp(fst, "apfs") == 0 || strcmp(fst, "hfs") == 0;
+    if (strcmp(sfs.f_fstypename, "apfs") == 0 || strcmp(sfs.f_fstypename, "hfs") == 0) return 1;
+    return 0;
 }
 
 int leech_fsevents_volume_persistent(const char *path, int *persistent_out) {
@@ -105,7 +105,8 @@ int leech_fsevents_collect(
 
     CFStringRef path = CFStringCreateWithCString(kCFAllocatorDefault, root, kCFStringEncodingUTF8);
     if (!path) return LEECH_FSE_ERR;
-    CFArrayRef arr = CFArrayCreate(kCFAllocatorDefault, (const void **)&path, 1, &kCFTypeArrayCallBacks);
+    const void *path_ref = path;
+    CFArrayRef arr = CFArrayCreate(kCFAllocatorDefault, &path_ref, 1, &kCFTypeArrayCallBacks);
     CFRelease(path);
     if (!arr) return LEECH_FSE_ERR;
 
@@ -120,7 +121,7 @@ int leech_fsevents_collect(
         .done = 0,
     };
 
-    FSEventStreamContext fctx = {0, &ctx, NULL, NULL, NULL};
+    FSEventStreamContext fctx = {.version = 0, .info = &ctx, .retain = NULL, .release = NULL, .copyDescription = NULL};
     FSEventStreamRef stream = FSEventStreamCreate(
         kCFAllocatorDefault,
         fse_callback,
@@ -129,11 +130,8 @@ int leech_fsevents_collect(
         since_id,
         0.0,
         kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer);
-    if (!stream) {
-        CFRelease(arr);
-        return LEECH_FSE_ERR;
-    }
     CFRelease(arr);
+    if (!stream) return LEECH_FSE_ERR;
 
     FSEventStreamScheduleWithRunLoop(stream, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
     if (!FSEventStreamStart(stream)) {
