@@ -125,8 +125,8 @@ Scan-related tools return `scanned_at_unix`, `from_cache`, and diagnostics (`mod
 | Tool | Flags | Purpose |
 | --- | --- | --- |
 | `plan_cleanup` | `--allow-delete`, write roots | Validate paths; mint `plan_id`, `confirm_phrase`, `items_digest`, and `expires_at_unix` (`--plan-ttl`, default 30 min) |
-| `apply_cleanup` | same | Trash or delete after exact confirm phrase; returns `moved_bytes` (planned size applied) and `freed_bytes` (actual `df` delta). Git checkouts are bundled to `<state_dir>/git-bundles/` before removal. Trash summaries note that space frees only after emptying Trash. |
-| `delete_local_snapshot` | `--allow-delete` and `--allow-snapshot-delete` | Delete one `com.apple.TimeMachine.*` snapshot via plan |
+| `apply_cleanup` | same | Trash or delete after exact confirm phrase; returns `moved_bytes` (planned size applied) and `freed_bytes` (actual `df` delta). Git checkouts are bundled to `<state_dir>/git-bundles/` before removal. Trash summaries note that space frees only after emptying Trash. Permanent `delete` results include `snapshot_followup` (see below). |
+| `delete_local_snapshot` | `--allow-delete` and `--allow-snapshot-delete` | Delete one `com.apple.TimeMachine.*` snapshot via plan; refuses `com.apple.os.update*` and more than one snapshot per apply |
 | `plan_move_archive` | `--allow-delete`, write roots | Plan a verified copy or zstd archive; skips secret filenames; mint `plan_token` |
 | `apply_move_archive` | same | Apply after `confirm: true`; SHA-256 verify; never copies secrets; source removal keeps skipped secret files |
 
@@ -197,10 +197,24 @@ The payload includes:
 - `free_bytes`, `total_bytes`, `used_bytes`, `threshold_gb`, `threshold_bytes`, `below_threshold`
 - `top_space_users` (`path`, `name`, `bytes`, `owner`) and `by_owner`
 - `changes_since_last_report` (`has_previous`, `previous_scanned_at_unix`, `total_delta_bytes`, `owner_deltas`) computed from the previous persisted summary
-- `df_vs_du` compact fields from `explain_disk_usage`
+- `df_vs_du` compact fields from `explain_disk_usage`, plus `eligible_snapshots` (non-protected local Time Machine names)
 - `proposed_cleanups` (`path`, `category`, `bytes`, `owner`, `reason`) plus `policy_skipped_count` / `policy_skipped_items`
+- `snapshot_followup` when non-protected `com.apple.TimeMachine.*` local snapshots exist
 
-After each successful call, Leech writes `<state_dir>/last-disk-report.json` so the next call on the same path can report changes. Pass `refresh: true` if the tree changed since the cached scan. The human summary covers free space vs threshold, alert status, top owners, the last-report delta, and reclaimable total.
+After each successful call, Leech writes `<state_dir>/last-disk-report.json` so the next call on the same path can report changes. Pass `refresh: true` if the tree changed since the cached scan. The human summary covers free space vs threshold, alert status, top owners, the last-report delta, reclaimable total, and a snapshot follow-up when eligible local Time Machine snapshots exist.
+
+### Snapshot follow-up after permanent delete
+
+On APFS, a permanent `apply_cleanup` (`method: "delete"`) does not always return space to `df` while a local Time Machine snapshot still holds the deleted blocks. Leech records the earliest modification time of the planned items **before** deletion, then (read-only, via `tmutil listlocalsnapshots`) proposes snapshots that likely still hold that data:
+
+- `com.apple.os.update*` and any name matching `protected_snapshot_prefixes` are **never** proposed
+- Time Machine snapshot names (`com.apple.TimeMachine.YYYY-MM-DD-HHMMSS.local`) are parsed to unix seconds; a snapshot is selected when its timestamp is **after** the deleted items' earliest mtime and **at or before** the deletion time
+- If a Time Machine snapshot timestamp cannot be parsed, it is included conservatively when it is `com.apple.TimeMachine.*` and not protected
+- `plan_cleanup` with `method: "delete"` mentions this follow-up in the human summary
+- Successful permanent `apply_cleanup` returns structured `snapshot_followup`: `{ snapshots, excluded_protected_count, hint, one_at_a_time: true, requires_allow_snapshot_delete: true }`. The hint states that APFS space is freed only after deleting holding local Time Machine snapshots **one at a time** (never `thinlocalsnapshots`), gated behind `--allow-snapshot-delete` and the plan/confirm flow, one snapshot per apply
+- Trash (`method: "trash"`) does not propose snapshot deletion
+- `disk_report` offers the same follow-up whenever non-protected local Time Machine snapshots exist
+- `delete_local_snapshot` stays behind `--allow-snapshot-delete` and plan/confirm, accepts only one snapshot per apply, never batches, never uses `thinlocalsnapshots`, and always refuses `com.apple.os.update`
 
 ### Audit log
 

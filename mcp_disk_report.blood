@@ -38,6 +38,7 @@ pub struct DiskReportDfVsDu {
     pub unaccounted_gap_bytes: u64
     pub snapshot_growth_alert: bool
     pub alert_reason: str
+    pub eligible_snapshots: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -59,6 +60,7 @@ pub struct DiskReport {
     pub proposed_cleanups: Vec<DiskReportCleanup>
     pub policy_skipped_count: u64
     pub policy_skipped_items: Vec<PolicySkip>
+    pub snapshot_followup: Option<SnapshotFollowup> = .None
 }
 
 @derive(std.Json)
@@ -205,7 +207,10 @@ pub fn assemble_disk_report(
     let (proposed, skipped) = proposed_from_cleanup(cleanup, policy, cap)
     let (mount_point, _) = volume_mount_info(path)
     let mac = std.os.target_os() == 1
-    let snaps = if mac { tmutil_list_backend(tm, if mount_point != "" { mount_point.clone() } else { path.clone() }) } else { [] }
+    let snap_vol = if mount_point != "" { mount_point.clone() } else { path.clone() }
+    let snaps = tmutil_list_backend(tm, snap_vol)
+    let followup_built = build_snapshot_followup(snaps.clone(), policy.protected_snapshot_prefixes.clone(), 0, now, false)
+    let snapshot_followup: Option<SnapshotFollowup> = if followup_built.snapshots.is_empty() { .None } else { .Some(followup_built.clone()) }
     let plist = if mac { diskutil_plist(if mount_point != "" { mount_point.clone() } else { path.clone() }) } else { "" }
     let purgeable = if mac { purgeable_from_diskutil_plist(plist) } else { 0 }
     let prev_gap = previous_df_du_record(state_dir, path)
@@ -255,10 +260,12 @@ pub fn assemble_disk_report(
             unaccounted_gap_bytes: explain.unaccounted_gap_bytes,
             snapshot_growth_alert: explain.snapshot_growth_alert,
             alert_reason: explain.alert_reason.clone(),
+            eligible_snapshots: followup_built.snapshots.clone(),
         },
         proposed_cleanups: proposed,
         policy_skipped_count: skipped.len(),
         policy_skipped_items: skipped,
+        snapshot_followup,
     }
 }
 
@@ -279,5 +286,20 @@ pub fn summarize_disk_report(r: DiskReport) -> str {
     }
     let mut_reclaim: u64 = 0
     for c in r.proposed_cleanups { mut_reclaim += c.bytes }
-    "Disk report for ${r.path}: free ${size_text(r.free_bytes)} of ${size_text(r.total_bytes)} (threshold ${r.threshold_gb} GiB, $thresh); $change; top owners: $owner_text; reclaimable ${size_text(mut_reclaim)}; ${r.policy_skipped_count} policy-skipped$alert"
+    let summary = "Disk report for ${r.path}: free ${size_text(r.free_bytes)} of ${size_text(r.total_bytes)} (threshold ${r.threshold_gb} GiB, $thresh); $change; top owners: $owner_text; reclaimable ${size_text(mut_reclaim)}; ${r.policy_skipped_count} policy-skipped$alert"
+    if r.snapshot_followup is .Some(follow) {
+        summary.push("; snapshot follow-up: ${follow.snapshots.len()} local Time Machine snapshot(s)")
+        if !follow.snapshots.is_empty() {
+            summary.push(" (")
+            let first = true
+            for name in follow.snapshots {
+                if !first { summary.push(", ") }
+                summary.push(name)
+                first = false
+            }
+            summary.push(")")
+        }
+        summary.push(". Deleting them one at a time behind --allow-snapshot-delete frees held space. ${follow.hint}")
+    }
+    summary
 }

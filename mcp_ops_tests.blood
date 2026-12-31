@@ -919,6 +919,327 @@ fn check_disk_report_policy(root: str) -> Result<(), str> needs { std.sys.Host, 
     .Ok(())
 }
 
+fn fake_local_snapshot(id: str, kind: str, deletable: bool) -> LocalSnapshot {
+    LocalSnapshot { id: id.clone(), date: id.clone(), kind: kind.clone(), deletable }
+}
+
+test "Time Machine snapshot timestamps parse and filter against mtime and deletion time" {
+    assert parse_timemachine_snapshot_unix("com.apple.TimeMachine.2024-01-15-120000.local") == .Some(1_705_320_000)
+    assert parse_timemachine_snapshot_unix("com.apple.TimeMachine.not-a-date.local") is .None
+    assert timemachine_id_from_unix(1_705_320_000) == "com.apple.TimeMachine.2024-01-15-120000.local"
+    let earliest: u32 = 1_705_320_000
+    let deleted_at: u32 = 1_705_323_600
+    let snaps: Vec<LocalSnapshot> = [
+        fake_local_snapshot("com.apple.TimeMachine.2024-01-15-110000.local", "timemachine", true),
+        fake_local_snapshot("com.apple.TimeMachine.2024-01-15-120000.local", "timemachine", true),
+        fake_local_snapshot("com.apple.TimeMachine.2024-01-15-123000.local", "timemachine", true),
+        fake_local_snapshot("com.apple.TimeMachine.2024-01-15-140000.local", "timemachine", true),
+        fake_local_snapshot("com.apple.TimeMachine.unparseable.local", "timemachine", true),
+        fake_local_snapshot("com.apple.os.update-ABC", "os.update", false),
+    ]
+    let follow = build_snapshot_followup(snaps, ["com.apple.os.update"], earliest, deleted_at, true)
+    assert follow.excluded_protected_count >= 1
+    assert follow.one_at_a_time
+    assert follow.requires_allow_snapshot_delete
+    assert follow.hint.contains("one at a time")
+    assert follow.hint.contains("thinlocalsnapshots")
+    assert follow.hint.contains("--allow-snapshot-delete")
+    let saw_hold = false
+    let saw_unparsed = false
+    for name in follow.snapshots {
+        assert !name.contains("os.update")
+        if name.contains("2024-01-15-123000") { saw_hold = true }
+        if name.contains("unparseable") { saw_unparsed = true }
+        assert !name.contains("2024-01-15-110000")
+        assert !name.contains("2024-01-15-140000")
+        assert name != "com.apple.TimeMachine.2024-01-15-120000.local"
+    }
+    assert saw_hold
+    assert saw_unparsed
+}
+
+test "snapshot_followup never proposes com.apple.os.update snapshots" {
+    let snaps: Vec<LocalSnapshot> = [
+        fake_local_snapshot("com.apple.os.update-MSUPrepareUpdate", "os.update", false),
+        fake_local_snapshot("com.apple.os.update-XYZ", "os.update", false),
+        fake_local_snapshot("com.apple.TimeMachine.2024-06-01-010203.local", "timemachine", true),
+    ]
+    let follow = build_snapshot_followup(snaps, ["com.apple.os.update"], 1, 2_000_000_000, false)
+    for name in follow.snapshots {
+        assert !name.starts_with("com.apple.os.update")
+        assert !name.contains("os.update")
+    }
+    assert follow.snapshots.len() == 1
+    assert follow.excluded_protected_count == 2
+    assert follow.snapshots[0].starts_with("com.apple.TimeMachine.")
+}
+
+fn check_apply_snapshot_followup(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, Folder, std.sys.FsSys, std.sys.Env, std.tasks.Tasks, std.sys.Clock, Volume } fails { std.sys.IoError } {
+    std.sys.Fs.write("$root/gone.bin", std.bytes.Bytes.zeroed(2048).into_vec())?
+    let write = WriteRoots.new()
+    if WriteRoots.add(mut write, root) is .Err(problem) { return .Err(problem) }
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let launch_del = McpLaunch {
+        read: ReadRoots.new(),
+        write,
+        state_dir: state_dir.clone(),
+        protect: [],
+        allow_delete: true,
+        allow_permanent_delete: true,
+        allow_snapshot_delete: false,
+    }
+    let plan_now: u32 = 1_900_000_800
+    let (plan_res, _) = plan_cleanup(launch_del, PlanStore { plans: [] }, ScanCache {}, ["$root/gone.bin"], "delete", plan_now, .Real)
+    let (plan, store) = match plan_res {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    if plan.earliest_modified_unix == 0 { return .Err("missing earliest mtime") }
+    let plan_summary = summarize_plan(plan.clone())
+    if !plan_summary.contains("Time Machine") || !plan_summary.contains("com.apple.os.update") { return .Err("plan summary missing snapshot follow-up") }
+    let hold_id = timemachine_id_from_unix(plan.earliest_modified_unix + 30)
+    let before_id = timemachine_id_from_unix(if plan.earliest_modified_unix > 120 { plan.earliest_modified_unix - 120 } else { 1 })
+    let after_id = timemachine_id_from_unix(plan_now + 10_000)
+    let fake = TmutilBackend.Fake {
+        snapshots: [
+            fake_local_snapshot(before_id.clone(), "timemachine", true),
+            fake_local_snapshot(hold_id.clone(), "timemachine", true),
+            fake_local_snapshot(after_id.clone(), "timemachine", true),
+            fake_local_snapshot("com.apple.os.update-HOLD", "os.update", false),
+        ],
+        delete_fail: false,
+    }
+    match apply_cleanup(launch_del, move store, plan.plan_id, plan.confirm_phrase, true, plan_now + 60, fake) {
+        .Ok((out, _)) => {
+            if out.snapshot_followup is .None { return .Err("delete missing snapshot_followup") }
+            let follow = match out.snapshot_followup {
+                .Some(v) => v
+                .None => return .Err("delete missing snapshot_followup")
+            }
+            if !follow.hint.contains("one at a time") { return .Err("hint missing one-at-a-time") }
+            if follow.excluded_protected_count < 1 { return .Err("os.update not excluded") }
+            let saw_hold = false
+            for name in follow.snapshots {
+                if name.contains("os.update") { return .Err("os.update proposed") }
+                if name == hold_id { saw_hold = true }
+                if name == before_id { return .Err("snapshot before mtime proposed") }
+                if name == after_id { return .Err("snapshot after deletion proposed") }
+            }
+            if !saw_hold { return .Err("holding snapshot missing") }
+            let summary = summarize_apply_cleanup(out, false)
+            if !summary.contains("Snapshot follow-up") && !summary.contains("Time Machine") { return .Err("apply summary missing follow-up") }
+        }
+        .Err(problem) => return .Err(problem)
+    }
+    std.sys.Fs.write("$root/trash.bin", std.bytes.Bytes.zeroed(1024).into_vec())?
+    let write2 = WriteRoots.new()
+    if WriteRoots.add(mut write2, root) is .Err(problem) { return .Err(problem) }
+    let launch_trash = McpLaunch {
+        read: ReadRoots.new(),
+        write: write2,
+        state_dir: state_dir.clone(),
+        protect: [],
+        allow_delete: true,
+        allow_permanent_delete: false,
+        allow_snapshot_delete: false,
+    }
+    let (trash_plan_res, _) = plan_cleanup(launch_trash, PlanStore { plans: [] }, ScanCache {}, ["$root/trash.bin"], "trash", plan_now + 1, .Real)
+    let (trash_plan, trash_store) = match trash_plan_res {
+        .Ok(v) => v
+        .Err(problem) => return .Err(problem)
+    }
+    let trash_summary = summarize_plan(trash_plan.clone())
+    if trash_summary.contains("snapshot deletion") { return .Err("trash plan proposed snapshot deletion") }
+    match apply_cleanup(launch_trash, move trash_store, trash_plan.plan_id, trash_plan.confirm_phrase, false, plan_now + 2, .Fake { snapshots: [fake_local_snapshot(hold_id, "timemachine", true)], delete_fail: false }) {
+        .Ok((out, _)) => {
+            if out.snapshot_followup is .Some(_) { return .Err("trash apply proposed snapshot_followup") }
+            let summary = summarize_apply_cleanup(out, true)
+            if summary.contains("snapshot_followup") || summary.contains("allow-snapshot-delete") { return .Err("trash summary proposed snapshot deletion") }
+        }
+        .Err(problem) => return .Err(problem)
+    }
+    .Ok(())
+}
+
+test "apply_cleanup delete includes snapshot_followup; trash does not" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("snap-follow") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            match check_apply_snapshot_followup(root)? {
+                .Ok(()) => {}
+                .Err(_) => { assert false; return }
+            }
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-snap-follow")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            match check_apply_snapshot_followup(dir.path())? {
+                .Ok(()) => {}
+                .Err(_) => { assert false; return }
+            }
+        }
+    }
+}
+
+fn check_disk_report_snapshot_followup(root: str) -> Result<(), str> needs { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/child")?
+    std.sys.Fs.write("$root/child/a.bin", std.bytes.Bytes.zeroed(1024).into_vec())?
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let (d, scan_ms) = finish_scan_disk(root, 1_900_000_810)
+    let scan_root = d.root.clone()
+    let tm_id = "com.apple.TimeMachine.2026-12-01-010203.local"
+    let report = assemble_disk_report(
+        mut d,
+        scan_root,
+        0,
+        1_900_000_810,
+        false,
+        "full",
+        scan_ms,
+        50,
+        10,
+        default_policy(),
+        .Fake {
+            snapshots: [
+                fake_local_snapshot(tm_id, "timemachine", true),
+                fake_local_snapshot("com.apple.os.update-REPORT", "os.update", false),
+            ],
+            delete_fail: false,
+        },
+        state_dir,
+        1_900_000_810,
+    )
+    if report.snapshot_followup is .None { return .Err("disk_report missing snapshot_followup") }
+    let follow = match report.snapshot_followup {
+        .Some(v) => v
+        .None => return .Err("disk_report missing snapshot_followup")
+    }
+    for name in follow.snapshots {
+        if name.contains("os.update") { return .Err("os.update in disk_report followup") }
+    }
+    let listed = false
+    for name in report.df_vs_du.eligible_snapshots {
+        if name == tm_id { listed = true }
+        if name.contains("os.update") { return .Err("os.update in eligible_snapshots") }
+    }
+    if !listed { return .Err("eligible snapshot missing") }
+    let summary = summarize_disk_report(report)
+    if !summary.contains("snapshot follow-up") { return .Err("disk_report summary missing follow-up") }
+    if !summary.contains("--allow-snapshot-delete") { return .Err("disk_report summary missing gate") }
+    if summary.contains("os.update-REPORT") { return .Err("os.update listed in summary") }
+    .Ok(())
+}
+
+test "disk_report summary offers snapshot follow-up for eligible Time Machine snapshots" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("disk-report-snap") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            match check_disk_report_snapshot_followup(root)? {
+                .Ok(()) => {}
+                .Err(_) => { assert false; return }
+            }
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-disk-report-snap")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            match check_disk_report_snapshot_followup(dir.path())? {
+                .Ok(()) => {}
+                .Err(_) => { assert false; return }
+            }
+        }
+    }
+}
+
+test "snapshot deletion rejects batches, os.update, and missing --allow-snapshot-delete" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let launch_denied = McpLaunch {
+            read: ReadRoots.new(),
+            write: WriteRoots.new(),
+            state_dir: "/no-such-leech-snapshot-state",
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let tm_a = "com.apple.TimeMachine.2024-01-15-120000.local"
+        let tm_b = "com.apple.TimeMachine.2024-01-16-120000.local"
+        let (denied, _) = plan_cleanup(launch_denied, PlanStore { plans: [] }, ScanCache {}, [tm_a.clone()], "trash", 1_900_000_820, .Real)
+        match denied {
+            .Err(msg) => assert msg.contains("no valid") || msg.contains("allow-snapshot-delete")
+            .Ok((plan, _)) => {
+                let hit = false
+                for r in plan.rejected { if r.contains("allow-snapshot-delete") { hit = true } }
+                assert hit
+            }
+        }
+        match delete_local_snapshot(launch_denied, PlanStore { plans: [] }, "2024-01-15T12:00:00", "plan", "x", 1, .Fake { snapshots: [], delete_fail: false }) {
+            .Err(msg) => assert msg.contains("allow-snapshot-delete")
+            .Ok(_) => assert false
+        }
+        let launch_ok = McpLaunch {
+            read: ReadRoots.new(),
+            write: WriteRoots.new(),
+            state_dir: "/no-such-leech-snapshot-state",
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: true,
+        }
+        let (batch, _) = plan_cleanup(launch_ok, PlanStore { plans: [] }, ScanCache {}, [tm_a.clone(), tm_b.clone()], "trash", 1_900_000_821, .Fake { snapshots: [], delete_fail: false })
+        match batch {
+            .Err(msg) => assert msg.contains("only one snapshot")
+            .Ok(_) => assert false
+        }
+        let (upd, _) = plan_cleanup(launch_ok, PlanStore { plans: [] }, ScanCache {}, ["com.apple.os.update-ABC"], "trash", 1_900_000_822, .Real)
+        match upd {
+            .Err(msg) => assert msg.contains("no valid") || msg.contains("protected")
+            .Ok((plan, _)) => {
+                let hit = false
+                for r in plan.rejected { if r.contains("protected") || r.contains("os.update") { hit = true } }
+                assert hit || plan.items.is_empty()
+            }
+        }
+        match delete_local_snapshot(launch_ok, PlanStore { plans: [] }, "com.apple.os.update-ABC", "plan", "x", 1, .Fake { snapshots: [], delete_fail: false }) {
+            .Err(msg) => assert msg.contains("protected") || msg.contains("os.update")
+            .Ok(_) => assert false
+        }
+        let date_a = snapshot_date_for_test(tm_a.clone())
+        let plan_one = CleanupPlan {
+            plan_id: "plan-batch",
+            confirm_phrase: "MOVE 2 ITEMS TO TRASH",
+            expires_at_unix: 1_900_001_000,
+            items: [
+                PlanItem { path: tm_a.clone(), bytes: 0, modified_unix: 1, method: "snapshot", snapshot_date: .Some(date_a.clone()) },
+                PlanItem { path: tm_b.clone(), bytes: 0, modified_unix: 1, method: "snapshot", snapshot_date: .Some(snapshot_date_for_test(tm_b.clone())) },
+            ],
+        }
+        match delete_local_snapshot(
+            launch_ok,
+            PlanStore { plans: [StoredPlan { plan: plan_one, item_hash: "x" }] },
+            date_a,
+            "plan-batch",
+            "MOVE 2 ITEMS TO TRASH",
+            1_900_000_823,
+            .Fake { snapshots: [fake_local_snapshot(tm_a, "timemachine", true), fake_local_snapshot(tm_b, "timemachine", true)], delete_fail: false },
+        ) {
+            .Err(msg) => assert msg.contains("only one snapshot")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+fn snapshot_date_for_test(id: str) -> str {
+    parse_tmutil_listlocalsnapshots(id)[0].date.clone()
+}
+
 test "disk_report proposed_cleanups skip policy-protected paths" {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
         if ops_botscratch_available() {
