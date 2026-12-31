@@ -548,7 +548,7 @@ test "apply_cleanup skips a file changed since plan" {
         let _ = try { std.tasks.sleep(std.time.millis(1100))? } catch { std.tasks.Cancelled { .. } => () }
         match apply_cleanup(launch, move store, plan.plan_id, plan.confirm_phrase, false, now, .Real) {
             .Ok((out, _)) => {
-                assert out.freed_bytes == 0
+                assert out.moved_bytes == 0
                 assert !out.items[0].ok
                 assert out.items[0].message == "changed since plan"
                 assert std.sys.Fs.exists(file_path) ?? false
@@ -588,10 +588,11 @@ test "apply_cleanup skips items changed since plan and logs audit" {
         std.sys.Fs.write("$root/stale/a.txt", std.bytes.Bytes.zeroed(2_000_000).into_vec())?
         match apply_cleanup(launch, move store, plan.plan_id, plan.confirm_phrase, false, now, .Real) {
             .Ok((out, _)) => {
-                assert out.freed_bytes == 0
+                assert out.moved_bytes == 0
                 assert out.items.len() == 1
                 assert !out.items[0].ok
                 assert out.items[0].message == "changed since plan"
+                assert std.sys.Fs.exists("$root/stale") ?? false
                 let audit = std.sys.Fs.read("$state_dir/audit.jsonl") ?? []
                 assert audit.len() > 0
             }
