@@ -261,6 +261,7 @@ pub struct ScanPathOut {
     pub changed_dirs: Vec<str>
     pub rescanned_bytes: u64
     pub fallback_reason: Option<str>
+    pub fsevents_error_detail: Option<str>
     pub fsevents_last_id: Option<u64>
     pub verify_drift_bytes: Option<i64>
 }
@@ -309,6 +310,7 @@ fn run_scan_path(mut state: McpState, args: ScanToolArgs, now: u32) -> mcp.Tool.
                 changed_dirs: d.changed_dirs.clone(),
                 rescanned_bytes: d.rescanned_bytes,
                 fallback_reason: d.fallback_reason.clone(),
+                fsevents_error_detail: d.fsevents_error_detail.clone(),
                 fsevents_last_id: d.fsevents_last_id,
                 verify_drift_bytes: d.verify_drift_bytes,
             }

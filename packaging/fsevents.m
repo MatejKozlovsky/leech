@@ -102,10 +102,10 @@ int leech_fsevents_collect(
     uint64_t *out_last_id,
     uint32_t *out_flags,
     char *out_paths,
-    size_t out_paths_cap,
+    uint64_t out_paths_cap,
     uint32_t *out_path_lens,
-    size_t max_events,
-    size_t *out_event_count) {
+    uint64_t max_events,
+    uint64_t *out_event_count) {
     if (!root || !out_last_id || !out_flags || !out_paths || !out_path_lens || !out_event_count)
         return LEECH_FSE_ERR;
     if (root[0] == '\0' || out_paths_cap == 0 || max_events == 0) return LEECH_FSE_ERR;
@@ -127,9 +127,9 @@ int leech_fsevents_collect(
         .since = since_id,
         .last_id = since_id,
         .paths = out_paths,
-        .paths_cap = out_paths_cap,
+        .paths_cap = (size_t)out_paths_cap,
         .path_lens = out_path_lens,
-        .max_events = max_events,
+        .max_events = (size_t)max_events,
         .count = 0,
         .done = 0,
     };
@@ -154,7 +154,7 @@ int leech_fsevents_collect(
     }
     FSEventStreamSetDispatchQueue(stream, queue);
     if (!FSEventStreamStart(stream)) {
-        dispatch_release(queue);
+        queue = NULL;
         FSEventStreamInvalidate(stream);
         FSEventStreamRelease(stream);
         return LEECH_FSE_ERR;
@@ -168,7 +168,7 @@ int leech_fsevents_collect(
     FSEventStreamStop(stream);
     FSEventStreamInvalidate(stream);
     FSEventStreamRelease(stream);
-    dispatch_release(queue);
+    queue = NULL;
 
     *out_last_id = ctx.last_id;
     *out_flags = ctx.aggregate_flags;

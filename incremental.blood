@@ -20,8 +20,17 @@ pub struct ScanDiagnostics {
     pub changed_dirs: Vec<str> = []
     pub rescanned_bytes: u64 = 0
     pub fallback_reason: Option<str> = .None
+    pub fsevents_error_detail: Option<str> = .None
     pub fsevents_last_id: Option<u64> = .None
     pub verify_drift_bytes: Option<i64> = .None
+}
+
+pub fn fsevents_fallback_diag(reason: str) -> (str, Option<str>) {
+    let prefix = "fsevents_error:"
+    if reason.starts_with(prefix) {
+        return ("fsevents_error", .Some(reason[prefix.len()..reason.len()].clone()))
+    }
+    (reason.clone(), .None)
 }
 
 pub struct IncrementalConfig {
@@ -67,7 +76,8 @@ pub fn finish_scan_configured(
             .Ok(res) => res
             .Err(reason) => {
                 let (disk, ms) = finish_scan_disk(scan_root, now)
-                (disk, ms, ScanDiagnostics { mode_used: "full", fallback_reason: .Some(reason), ..ScanDiagnostics {} })
+                let (fb, detail) = fsevents_fallback_diag(reason)
+                (disk, ms, ScanDiagnostics { mode_used: "full", fallback_reason: .Some(fb), fsevents_error_detail: detail, ..ScanDiagnostics {} })
             }
         }
     }
@@ -113,7 +123,10 @@ fn try_incremental(
     if bundle.snap.fsevents_persistent == .Some(false) { return .Err("VolumeFSEventsNotPersistent") }
     let since = bundle.snap.fsevents_last_id ?? 0
     let collect = fsevents_collect_backend(cfg.backend, [scan_root.clone()], since)
-    if collect.native_error { return .Err("fsevents_error") }
+    if collect.native_error {
+        let detail = collect.error_detail ?? "unknown"
+        return .Err("fsevents_error:$detail")
+    }
     if collect.unsupported { return .Err("FSEventsUnavailable") }
     if !collect.volume_persistent { return .Err("VolumeFSEventsNotPersistent") }
     if bundle.snap.fsevents_uuid is .Some(want) && want != collect.volume_uuid && collect.volume_uuid != "" {
@@ -248,23 +261,23 @@ pub fn snapshot_fsevents_fields(
     root: str,
     last_id: u64,
     backend: FseventsBackend,
-) -> (Option<u64>, Option<str>, Option<bool>) needs { std.os.Libc, FseventsNative, std.mem.Arena } {
+) -> (Option<u64>, Option<str>, Option<bool>, Option<str>) needs { std.os.Libc, FseventsNative, std.mem.Arena } {
     if backend is .Fake { last_id: fake_id, uuid, persistent, .. } {
         let id = if fake_id > last_id { fake_id } else { last_id }
-        return (.Some(id), .Some(uuid.clone()), .Some(persistent))
+        return (.Some(id), .Some(uuid.clone()), .Some(persistent), .None)
     }
-    if std.os.target_os() != 1 { return (.None, .None, .None) }
+    if std.os.target_os() != 1 { return (.None, .None, .None, .None) }
     let uuid = match volume_fsevents_uuid(root) {
         .Ok(v) => v
         .Err(_) => ""
     }
     let persistent = volume_fsevents_persistent(root)
-    let cur = match fsevents_current_event_id() {
-        .Ok(v) => v
-        .Err(_) => last_id
+    let (cur, snap_detail): (u64, Option<str>) = match fsevents_current_event_id() {
+        .Ok(v) => (v, .None)
+        .Err(d) => (last_id, .Some(d.clone()))
     }
     let id = if cur > last_id { cur } else { last_id }
-    (.Some(id), if uuid == "" { .None } else { .Some(uuid) }, .Some(persistent))
+    (.Some(id), if uuid == "" { .None } else { .Some(uuid) }, .Some(persistent), snap_detail)
 }
 
 pub fn cached_scan_baseline(move entry: CachedScan) -> IncrementalBaseline {

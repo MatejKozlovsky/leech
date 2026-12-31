@@ -146,11 +146,17 @@ pub fn acquire_scan(
         backend: backend.clone(),
     }
     let (disk, scan_ms, diagnostics) = finish_scan_configured(resolved.clone(), now, cfg, prior)
-    let (last_id, uuid, persistent) = snapshot_fsevents_fields(
+    let (last_id, uuid, persistent, snap_fse_detail) = snapshot_fsevents_fields(
         scan_key.clone(),
         diagnostics.fsevents_last_id ?? 0,
         backend,
     )
+    let fse_detail: Option<str> = if snap_fse_detail is .Some(d) { .Some(d.clone()) } else { diagnostics.fsevents_error_detail.clone() }
+    let diagnostics = ScanDiagnostics {
+        fsevents_last_id: last_id,
+        fsevents_error_detail: fse_detail,
+        ..diagnostics
+    }
     let (base_snap, disk) = snapshot_from_disk(disk, scan_ms)
     let snap = SnapshotRecord {
         fsevents_last_id: last_id,

@@ -18,20 +18,25 @@ pub const FLAG_ITEM_IS_DIR: u32 = 0x20_0000
 pub const MAX_FSEVENTS: u64 = 8192
 pub const PATH_BUF: u64 = 4 * 1024 * 1024
 
+/// Flat out-parameters for C pointers (same pattern as `scan.Want` / `GetFileTime`).
+@repr(C) struct FseventsOutU64 { value: u64 }
+@repr(C) struct FseventsOutU32 { value: u32 }
+@repr(C) struct FseventsOutI32 { value: i32 }
+
 shareable extern service FseventsNative {
-    fn current_event_id(mut out_id: u64) -> i32 = "leech_fsevents_current_event_id"
+    fn current_event_id(mut out_id: FseventsOutU64) -> i32 = "leech_fsevents_current_event_id"
     fn volume_uuid(path: std.ffi.CStr, @ptr mut uuid: [u8]) -> i32 = "leech_fsevents_volume_uuid"
-    fn volume_persistent(path: std.ffi.CStr, mut out: i32) -> i32 = "leech_fsevents_volume_persistent"
+    fn volume_persistent(path: std.ffi.CStr, mut out: FseventsOutI32) -> i32 = "leech_fsevents_volume_persistent"
     fn collect(
         root: std.ffi.CStr,
         since_id: u64,
-        mut last_id: u64,
-        mut flags: u32,
+        mut last_id: FseventsOutU64,
+        mut flags: FseventsOutU32,
         mut paths: [u8],
         paths_cap: u64,
         mut lens: [u32],
         max_events: u64,
-        mut event_count: u64,
+        mut event_count: FseventsOutU64,
     ) -> i32 = "leech_fsevents_collect"
 }
 
@@ -67,6 +72,7 @@ pub struct FseventsCollect {
     pub volume_persistent: bool
     pub unsupported: bool
     pub native_error: bool
+    pub error_detail: Option<str> = .None
 }
 
 pub fn volume_fsevents_uuid(root: str) -> Result<str, str> needs { std.os.Libc, FseventsNative, std.mem.Arena } {
@@ -83,16 +89,17 @@ pub fn volume_fsevents_uuid(root: str) -> Result<str, str> needs { std.os.Libc, 
 pub fn volume_fsevents_persistent(root: str) -> bool needs { std.os.Libc, FseventsNative, std.mem.Arena } {
     if std.os.target_os() != 1 { return false }
     let path = try { std.ffi.CStr.from_str(root)? } catch { std.Malformed { .. } => return false }
-    let out: i32 = 0
+    let out = FseventsOutI32 { value: 0 }
     if FseventsNative.volume_persistent(path, mut out) != 0 { return false }
-    out != 0
+    out.value != 0
 }
 
 pub fn fsevents_current_event_id() -> Result<u64, str> needs { std.os.Libc, FseventsNative } {
     if std.os.target_os() != 1 { return .Err("fsevents unavailable") }
-    let id: u64 = 0
-    if FseventsNative.current_event_id(mut id) != 0 { return .Err("FSEventsGetCurrentEventId failed") }
-    .Ok(id)
+    let out = FseventsOutU64 { value: 0 }
+    let rc = FseventsNative.current_event_id(mut out)
+    if rc != 0 { return .Err("current_event_id rc=$rc") }
+    .Ok(out.value)
 }
 
 pub fn fsevents_collect_backend(backend: FseventsBackend, roots: Vec<str>, since_id: u64) -> FseventsCollect needs { std.os.Libc, FseventsNative, std.mem.Arena } {
@@ -106,15 +113,16 @@ pub fn fsevents_collect_backend(backend: FseventsBackend, roots: Vec<str>, since
                 volume_persistent: persistent,
                 unsupported: false,
                 native_error: false,
+                error_detail: .None,
             }
         }
         .Real => ()
     }
     if std.os.target_os() != 1 {
-        return FseventsCollect { events: [], stream_flags: 0, last_id: since_id, volume_uuid: "", volume_persistent: false, unsupported: true, native_error: false }
+        return FseventsCollect { events: [], stream_flags: 0, last_id: since_id, volume_uuid: "", volume_persistent: false, unsupported: true, native_error: false, error_detail: .None }
     }
     if roots.is_empty() {
-        return FseventsCollect { events: [], stream_flags: 0, last_id: since_id, volume_uuid: "", volume_persistent: false, unsupported: true, native_error: false }
+        return FseventsCollect { events: [], stream_flags: 0, last_id: since_id, volume_uuid: "", volume_persistent: false, unsupported: true, native_error: false, error_detail: .None }
     }
     let scan_root = roots[0].clone()
     let vol_uuid = match volume_fsevents_uuid(scan_root) {
@@ -124,20 +132,32 @@ pub fn fsevents_collect_backend(backend: FseventsBackend, roots: Vec<str>, since
     let persistent = volume_fsevents_persistent(scan_root)
     let paths_buf = std.bytes.Bytes.zeroed(PATH_BUF)
     let lens_buf: buf<u32> = std.buf.filled<u32>(MAX_FSEVENTS, 0)
-    let last_id: u64 = since_id
-    let flags: u32 = 0
-    let count: u64 = 0
+    let last_out = FseventsOutU64 { value: since_id }
+    let flags_out = FseventsOutU32 { value: 0 }
+    let count_out = FseventsOutU64 { value: 0 }
     let c_root = try { std.ffi.CStr.from_str(scan_root)? } catch { std.Malformed { .. } => {
-        return FseventsCollect { events: [], stream_flags: 0, last_id: since_id, volume_uuid: vol_uuid, volume_persistent: persistent, unsupported: true, native_error: false }
+        return FseventsCollect { events: [], stream_flags: 0, last_id: since_id, volume_uuid: vol_uuid, volume_persistent: persistent, unsupported: true, native_error: false, error_detail: .None }
     } }
     let paths_slice: [u8] = paths_buf.slice_mut(0, PATH_BUF)
     let lens_slice: [u32] = std.buf.slice_mut<u32>(mut lens_buf, 0, MAX_FSEVENTS)
-    let rc = FseventsNative.collect(c_root, since_id, mut last_id, mut flags, mut paths_slice, PATH_BUF, mut lens_slice, MAX_FSEVENTS, mut count)
+    let rc = FseventsNative.collect(c_root, since_id, mut last_out, mut flags_out, mut paths_slice, PATH_BUF, mut lens_slice, MAX_FSEVENTS, mut count_out)
     if rc != 0 {
-        return FseventsCollect { events: [], stream_flags: 0, last_id: since_id, volume_uuid: vol_uuid, volume_persistent: persistent, unsupported: false, native_error: true }
+        return FseventsCollect {
+            events: [],
+            stream_flags: 0,
+            last_id: since_id,
+            volume_uuid: vol_uuid,
+            volume_persistent: persistent,
+            unsupported: false,
+            native_error: true,
+            error_detail: .Some("collect rc=$rc"),
+        }
     }
+    let count = count_out.value
+    let last_id = last_out.value
+    let flags = flags_out.value
     let parsed = decode_event_paths(paths_slice, lens_slice, count)
-    FseventsCollect { events: parsed, stream_flags: flags, last_id, volume_uuid: vol_uuid, volume_persistent: persistent, unsupported: false, native_error: false }
+    FseventsCollect { events: parsed, stream_flags: flags, last_id, volume_uuid: vol_uuid, volume_persistent: persistent, unsupported: false, native_error: false, error_detail: .None }
 }
 
 fn aggregate_flags(events: Vec<RawFsevent>) -> u32 {

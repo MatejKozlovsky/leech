@@ -295,11 +295,13 @@ def fake_event_env(path):
         return {}
     return {"LEECH_MCP_FSEVENTS_FAKE_PATH": path}
 
-# 12a: full baseline then incremental after touching a file (new server picks up fake event env)
+# 12a: full baseline then incremental after touching a file
 p_inc_full = server(inc_extra, fake_seed_env())
 err, _, st_full = rpc(p_inc_full, "scan_path", {"path": INC, "mode": "full"})
 if err:
     fail(f"12a full scan: {st_full}")
+if is_darwin and not st_full.get("fsevents_last_id"):
+    fail(f"12a full scan missing fsevents_last_id (baseline): {st_full!r}")
 total_after_full = (st_full.get("report") or {}).get("total_bytes")
 if total_after_full is None:
     fail(f"12a missing total_bytes: {st_full!r}")
@@ -309,15 +311,21 @@ p_inc_full.wait(timeout=5)
 touched = f"{INC}/sub/touched.bin"
 with open(touched, "wb") as f:
     f.write(b"\0" * 400_000)
+if is_darwin:
+    time.sleep(2)
 p_inc = server(inc_extra, fake_event_env(touched))
 err, _, st_inc = rpc(p_inc, "scan_path", {"path": INC, "mode": "incremental"})
 if err:
     fail(f"12a incremental: {st_inc}")
 if st_inc.get("mode_used") != "incremental":
-    fail(f"12a mode_used: {st_inc.get('mode_used')!r}")
+    detail = st_inc.get("fsevents_error_detail") or ""
+    fb = st_inc.get("fallback_reason") or ""
+    fail(f"12a mode_used: {st_inc.get('mode_used')!r} fallback={fb!r} detail={detail!r} body={st_inc!r}")
 changed = st_inc.get("changed_dirs") or []
 if len(changed) < 1:
     fail(f"12a changed_dirs: {changed!r}")
+if is_darwin and not any("sub" in d for d in changed):
+    fail(f"12a changed_dirs missing subdir on macOS: {changed!r}")
 total_inc = (st_inc.get("report") or {}).get("total_bytes", st_inc.get("total_bytes"))
 if total_inc is None:
     fail(f"12a incremental total missing: {st_inc!r}")
