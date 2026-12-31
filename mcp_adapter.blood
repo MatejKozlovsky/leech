@@ -1,0 +1,660 @@
+/// Model Context Protocol adapter for Leech (`leech mcp`).
+namespace leech
+
+priv fn read_only_annotations() -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
+}
+
+priv fn destructive_annotations() -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        read_only_hint: .Some(false),
+        destructive_hint: .Some(true),
+        idempotent_hint: .Some(false),
+        open_world_hint: .Some(false),
+    }
+}
+
+pub struct McpState {
+    pub launch: McpLaunch
+    pub cache: ScanCache
+    pub plans: PlanStore
+    pub tm: TmutilBackend
+}
+
+pub fn McpState.new(move launch: McpLaunch) -> McpState {
+    McpState { launch, cache: ScanCache {}, plans: PlanStore { plans: [] }, tm: .Real }
+}
+
+pub fn run_mcp(args: [str]) -> u8 needs { std.sys.Stdio, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+    let launch = match McpLaunch.parse(args) {
+        .Ok(l) => l
+        .Err(problem) => { std.sys.Stdio.eprintln("leech mcp: $problem"); return 1 }
+    }
+    if launch.print_launchd {
+        let bin = std.sys.Env.var("LEECH_BIN") ?? "leech"
+        std.sys.Stdio.eprintln(launchd_plist(launch, bin))
+        return 0
+    }
+    if launch.http_bind is .Some(_) {
+        let token_path = launch.token_file ?? {
+            std.sys.Stdio.eprintln("leech mcp: HTTP mode requires --token-file")
+            return 1
+        }
+        let token = match load_bearer_token(token_path) {
+            .Ok(t) => t
+            .Err(problem) => { std.sys.Stdio.eprintln("leech mcp: $problem"); return 1 }
+        }
+        return run_mcp_http(move launch, move token) catch {
+            mcp.Error { message, .. } => { std.sys.Stdio.eprintln("leech mcp: $message"); 1 }
+        }
+    }
+    try {
+        let catalog = build_catalog(launch)?
+        let config = mcp.Session.Config.new("leech", MCP_VERSION.clone())
+        let session = mcp.Session.new(move config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        let state = McpState.new(launch)
+        while runner.next(mut session)? is .Some(event) {
+            handle_event(mut session, mut state, move event)
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("leech mcp: $message"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("leech mcp: $message"); 1 }
+    }
+}
+
+fn handle_event(mut session: mcp.Session, mut state: McpState, move event: mcp.Event) needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+    match move event {
+        .CallTool(call) => {
+            let out = dispatch_tool(mut state, call)
+            let _ = session.reply_tool(call.id, move out)
+        }
+        _ => ()
+    }
+}
+
+pub fn dispatch_tool(mut state: McpState, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+    let name = call.name
+    let launch = state.launch
+    let now = seconds_now()
+    if name == "agent_folders" {
+        return tool_json_summary(agent_folders_full(launch), "Read roots: ${launch.read.roots.len()}, write roots: ${launch.write.roots.len()}")
+    }
+    if name == "scan_path" {
+        return match try call.decode<ScanToolArgs>() {
+            .Ok(args) => run_scan_path(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "largest_entries" {
+        return match try call.decode<LargestToolArgs>() {
+            .Ok(args) => run_largest(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "cleanup_candidates" {
+        return match try call.decode<CleanupToolArgs>() {
+            .Ok(args) => run_cleanup(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "volume_space" {
+        return match try call.decode<PathArgs>() {
+            .Ok(args) => run_volume(launch.read, args.path)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "list_snapshots" {
+        let args = ListSnapshotsArgs { path: .None }
+        match try call.decode<ListSnapshotsArgs>() {
+            .Ok(v) => { args = v }
+            .Err(_) => {}
+        }
+        return run_list_snapshots(launch, args)
+    }
+    if name == "changes_since" {
+        return match try call.decode<ChangesSinceArgs>() {
+            .Ok(args) => run_changes_since(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "disk_status" {
+        return match try call.decode<DiskStatusArgs>() {
+            .Ok(args) => run_disk_status(launch, state.tm, args)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "reclaim_estimate" {
+        return match try call.decode<ReclaimArgs>() {
+            .Ok(args) => run_reclaim(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "plan_cleanup" {
+        return match try call.decode<PlanCleanupArgs>() {
+            .Ok(args) => run_plan_cleanup(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "apply_cleanup" {
+        return match try call.decode<ApplyCleanupArgs>() {
+            .Ok(args) => run_apply_cleanup(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "list_local_snapshots" {
+        return match try call.decode<ListLocalSnapshotsArgs>() {
+            .Ok(args) => run_list_local_snapshots(state.tm, args)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    if name == "delete_local_snapshot" {
+        return match try call.decode<DeleteSnapshotArgs>() {
+            .Ok(args) => run_delete_snapshot(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
+    mcp.Tool.Result.error("unknown tool: $name")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PathArgs { path: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ScanToolArgs { path: str, refresh: Option<bool> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LargestToolArgs {
+    path: str
+    limit: Option<u64> = .None
+    kind: Option<str> = .None
+    depth: Option<u64> = .None
+    min_bytes: Option<u64> = .None
+    refresh: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct CleanupToolArgs {
+    path: str
+    min_size_tier: Option<u64> = .None
+    min_age_tier: Option<u64> = .None
+    categories: Option<Vec<str>> = .None
+    query: Option<str> = .None
+    include_worktrees: Option<bool> = .None
+    refresh: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ListSnapshotsArgs { path: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChangesSinceArgs {
+    path: str
+    since: Option<str> = .None
+    limit: Option<u64> = .None
+    min_delta_bytes: Option<u64> = .None
+    refresh: Option<bool> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DiskStatusArgs {
+    path: Option<str> = .None
+    warn_free_bytes: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ReclaimArgs { path: str, limit: Option<u64> = .None, refresh: Option<bool> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PlanCleanupArgs {
+    items: Vec<str>
+    method: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ApplyCleanupArgs {
+    plan_id: str
+    confirm: str
+    method: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ListLocalSnapshotsArgs { volume: Option<str> = .None }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeleteSnapshotArgs {
+    date: str
+    plan_id: str
+    confirm: str
+}
+
+@derive(std.Json)
+pub struct ScanPathOut {
+    pub report: DiskScanSummary
+    pub scanned_at_unix: u32
+    pub from_cache: bool
+}
+
+fn run_scan_path(mut state: McpState, args: ScanToolArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+    let launch = state.launch
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, args.refresh ?? false, now)
+    state.cache = cache
+    match res {
+        .Ok(acq) => {
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scope = acq.scope
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let scan_ms = acq.scan_ms
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
+            let entry = match taken {
+                .Ok(v) => v
+                .Err(problem) => {
+                    state.cache = cache2
+                    return mcp.Tool.Result.error(problem)
+                }
+            }
+            state.cache = cache2
+            let env = ScanEnvelope { scanned_at_unix: scanned_at, from_cache, scan_ms }
+            let report = summary_at_scope(entry.disk, scope, scan_ms, scanned_at, from_cache, resolved_path.clone())
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path, move entry, launch, now)
+            let out = ScanPathOut { report: report.clone(), scanned_at_unix: env.scanned_at_unix, from_cache: env.from_cache }
+            tool_json_summary(out, summarize_scan(report, env))
+        }
+        .Err(problem) => mcp.Tool.Result.error(problem)
+    }
+}
+
+fn run_largest(mut state: McpState, args: LargestToolArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+    let launch = state.launch
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, args.refresh ?? false, now)
+    state.cache = cache
+    match res {
+        .Ok(acq) => {
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let scope = acq.scope
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
+            let entry = match taken {
+                .Ok(v) => v
+                .Err(problem) => {
+                    state.cache = cache2
+                    return mcp.Tool.Result.error(problem)
+                }
+            }
+            state.cache = cache2
+            let limit = args.limit ?? 20
+            let min_bytes = args.min_bytes ?? 1_000_000
+            let (folders, files) = match args.kind ?? "folders" {
+                "folders" => (true, false)
+                "files" => (false, true)
+                "both" => (true, true)
+                other => return mcp.Tool.Result.error("kind must be folders, files, or both (got $other)")
+            }
+            let depth = args.depth ?? 1
+            let rows = largest_entries(entry.disk, scope, limit, folders, files, min_bytes, depth)
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path.clone(), move entry, launch, now)
+            tool_json_summary(
+                LargestOut { rows: rows.clone(), scanned_at_unix: scanned_at, from_cache },
+                summarize_entry_rows(rows, resolved_path, from_cache),
+            )
+        }
+        .Err(problem) => mcp.Tool.Result.error(problem)
+    }
+}
+
+@derive(std.Json)
+priv struct LargestOut { rows: Vec<EntryRow>, scanned_at_unix: u32, from_cache: bool }
+
+fn run_cleanup(mut state: McpState, args: CleanupToolArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+    let launch = state.launch
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, args.refresh ?? false, now)
+    state.cache = cache
+    match res {
+        .Ok(acq) => {
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
+            let entry = match taken {
+                .Ok(v) => v
+                .Err(problem) => {
+                    state.cache = cache2
+                    return mcp.Tool.Result.error(problem)
+                }
+            }
+            state.cache = cache2
+            let size = clamp_tier(args.min_size_tier ?? 0, MIN_BYTES.len())
+            let age = clamp_tier(args.min_age_tier ?? 0, AGES.len())
+            let categories = if args.categories is .Some(list) { kind_mask(list) } else { 0 }
+            let q = args.query ?? ""
+            let f = Filters { size, age, categories, query: q.clone(), trees: args.include_worktrees ?? false }
+            let rows = cleanup_candidates(mut entry.disk, f, args.include_worktrees ?? false)
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path.clone(), move entry, launch, now)
+            tool_json_summary(
+                CleanupOut { rows: rows.clone(), scanned_at_unix: scanned_at, from_cache },
+                summarize_cleanup_rows(rows, resolved_path, from_cache),
+            )
+        }
+        .Err(problem) => mcp.Tool.Result.error(problem)
+    }
+}
+
+@derive(std.Json)
+priv struct CleanupOut { rows: Vec<CleanupRow>, scanned_at_unix: u32, from_cache: bool }
+
+fn run_volume(roots: ReadRoots, path: str) -> mcp.Tool.Result needs { std.os.Libc, Volume, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let p = match roots.resolve(path) {
+        .Ok(v) => v
+        .Err(problem) => return mcp.Tool.Result.error(problem)
+    }
+    let report = volume_report(p)
+    tool_json_summary(report.clone(), "Free ${report.free} of ${report.total} on volume for $p")
+}
+
+@derive(std.Json)
+priv struct ListSnapshotsOut { snapshots: Vec<SnapshotMeta> }
+
+fn run_list_snapshots(launch: McpLaunch, args: ListSnapshotsArgs) -> mcp.Tool.Result needs { std.sys.Fs } {
+    let metas = list_snapshot_files(launch.state_dir, args.path)
+    tool_json_summary(ListSnapshotsOut { snapshots: metas.clone() }, "${metas.len()} stored snapshots")
+}
+
+fn run_changes_since(mut state: McpState, args: ChangesSinceArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+    let since = args.since ?? "last"
+    let resolved = match state.launch.read.resolve(args.path) {
+        .Ok(p) => p
+        .Err(problem) => return mcp.Tool.Result.error(problem)
+    }
+    let baseline = match pick_snapshot(state.launch.state_dir, resolved.clone(), since, now) catch { std.sys.IoError { .. } => .Err("snapshot io") } {
+        .Ok(s) => s
+        .Err(problem) => return mcp.Tool.Result.error(problem)
+    }
+    let launch = state.launch
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, args.refresh ?? false, now)
+    state.cache = cache
+    match res {
+        .Ok(acq) => {
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scan_ms = acq.scan_ms
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
+            let entry = match taken {
+                .Ok(v) => v
+                .Err(problem) => {
+                    state.cache = cache2
+                    return mcp.Tool.Result.error(problem)
+                }
+            }
+            state.cache = cache2
+            let (after, disk) = snapshot_from_disk(entry.disk, scan_ms)
+            let entry2 = CachedScan {
+                scan_root: entry.scan_root,
+                scanned_at: entry.scanned_at,
+                last_used: entry.last_used,
+                scan_ms: entry.scan_ms,
+                disk,
+                weight_bytes: entry.weight_bytes,
+            }
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path, move entry2, launch, now)
+            let report = ChangesReport {
+                from_cache,
+                scanned_at_unix: scanned_at,
+                baseline_file: baseline.root.clone(),
+                ..diff_snapshots(baseline, after, args.limit ?? 20, args.min_delta_bytes ?? 1_048_576)
+            }
+            tool_json_summary(report.clone(), summarize_changes(report))
+        }
+        .Err(problem) => mcp.Tool.Result.error(problem)
+    }
+}
+
+fn run_disk_status(launch: McpLaunch, tm: TmutilBackend, args: DiskStatusArgs) -> mcp.Tool.Result needs { Volume, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let warn = args.warn_free_bytes ?? 10_737_418_240
+    match disk_status(launch.read, args.path, warn, tm) {
+        .Ok(st) => tool_json_summary(st.clone(), summarize_disk_status(st)),
+        .Err(problem) => mcp.Tool.Result.error(problem),
+    }
+}
+
+fn run_reclaim(mut state: McpState, args: ReclaimArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+    let launch = state.launch
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, args.refresh ?? false, now)
+    state.cache = cache
+    match res {
+        .Ok(acq) => {
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let scan_ms = acq.scan_ms
+            let scope = acq.scope
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
+            let entry = match taken {
+                .Ok(v) => v
+                .Err(problem) => {
+                    state.cache = cache2
+                    return mcp.Tool.Result.error(problem)
+                }
+            }
+            state.cache = cache2
+            let acq_info = AcquiredScan {
+                cache_key: cache_key.clone(),
+                held_disk: .None,
+                scope,
+                scanned_at_unix: scanned_at,
+                scan_ms,
+                from_cache,
+                resolved_path: resolved_path.clone(),
+            }
+            let est = reclaim_estimate(mut entry.disk, acq_info, state.tm, args.limit ?? 50)
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path, move entry, launch, now)
+            tool_json_summary(est.clone(), summarize_reclaim_rows(est.rows.clone(), est.path))
+        }
+        .Err(problem) => mcp.Tool.Result.error(problem)
+    }
+}
+
+fn run_plan_cleanup(mut state: McpState, args: PlanCleanupArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let method = args.method ?? "trash"
+    let backup = plan_store_copy(state.plans)
+    let (res, cache) = plan_cleanup(state.launch, move state.plans, move state.cache, args.items, method, now, state.tm)
+    state.cache = cache
+    match res {
+        .Ok((plan, store)) => {
+            state.plans = store
+            tool_json_summary(plan.clone(), summarize_plan(plan))
+        }
+        .Err(problem) => {
+            state.plans = backup
+            mcp.Tool.Result.error(problem)
+        }
+    }
+}
+
+fn run_apply_cleanup(mut state: McpState, args: ApplyCleanupArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, Folder, Volume, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.FsSys, std.sys.Env, std.sys.Clock } {
+    let permanent = args.method == .Some("delete")
+    let backup = plan_store_copy(state.plans)
+    match apply_cleanup(state.launch, move state.plans, args.plan_id, args.confirm, permanent, now, state.tm) {
+        .Ok((out, store)) => {
+            state.plans = store
+            let applied: u64 = 0
+            for it in out.items {
+                if it.ok { applied += 1 }
+            }
+            if applied == 0 && !out.items.is_empty() {
+                let why = ""
+                for it in out.items {
+                    if why != "" { why.push("; ") }
+                    why.push("${it.path}: ${it.message}")
+                }
+                return mcp.Tool.Result.error("cleanup applied nothing ($why)")
+            }
+            let trash_method = !permanent
+            tool_json_summary(out.clone(), summarize_apply_cleanup(out, trash_method))
+        }
+        .Err(problem) => {
+            state.plans = backup
+            mcp.Tool.Result.error(problem)
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct ListLocalSnapshotsOut { snapshots: Vec<LocalSnapshot> }
+
+fn run_list_local_snapshots(tm: TmutilBackend, args: ListLocalSnapshotsArgs) -> mcp.Tool.Result needs { std.sys.Process } {
+    let vol = args.volume ?? ""
+    let rows = tmutil_list_backend(tm, vol)
+    tool_json_summary(ListLocalSnapshotsOut { snapshots: rows.clone() }, "${rows.len()} local snapshots")
+}
+
+fn run_delete_snapshot(mut state: McpState, args: DeleteSnapshotArgs, now: u32) -> mcp.Tool.Result needs { Volume, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.FsSys, std.sys.Env } {
+    let backup = plan_store_copy(state.plans)
+    match delete_local_snapshot(
+        state.launch,
+        move state.plans,
+        args.date,
+        args.plan_id,
+        args.confirm,
+        now,
+        state.tm,
+    ) {
+        .Ok((out, store)) => {
+            state.plans = store
+            let summary = if out.ok {
+                "Deleted snapshot ${out.date}: free ${size_text(out.free_before)} -> ${size_text(out.free_after)}"
+            } else {
+                "Snapshot delete failed: ${out.message}"
+            }
+            tool_json_summary(out.clone(), summary)
+        }
+        .Err(problem) => {
+            state.plans = backup
+            mcp.Tool.Result.error(problem)
+        }
+    }
+}
+
+fn clamp_tier(tier: u64, count: u64) -> u64 { if tier >= count { count - 1 } else { tier } }
+
+pub fn tool_json_summary<T: std.Json>(value: T, move summary: str) -> mcp.Tool.Result {
+    match try mcp.Tool.Result.structured(value) {
+        .Ok(r) => {
+            mcp.Tool.Result { content: [.Text(move summary)], structured: r.structured, status: r.status }
+        }
+        .Err(e) => mcp.Tool.Result.error(e.message),
+    }
+}
+
+pub fn build_mcp_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
+    build_catalog(launch)?
+}
+
+pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
+    let path_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?
+    let scan_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string"},"refresh":{"type":"boolean"}},"required":["path"]}"#,
+    )?
+    let largest_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["folders","files","both"]},"depth":{"type":"integer","minimum":1},"min_bytes":{"type":"integer","minimum":0},"refresh":{"type":"boolean"}},"required":["path"]}"#,
+    )?
+    let cleanup_schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"path":{"type":"string"},"min_size_tier":{"type":"integer","minimum":0,"maximum":4},"min_age_tier":{"type":"integer","minimum":0,"maximum":4},"categories":{"type":"array","items":{"type":"string"}},"query":{"type":"string"},"include_worktrees":{"type":"boolean"},"refresh":{"type":"boolean"}},"required":["path"]}"#,
+    )?
+    let empty = mcp.Schema.empty_object()
+    let tools: Vec<mcp.Tool> = [
+        tool_read("agent_folders", "Granted read/write roots and maintenance flags.", empty, "Agent folders"),
+        tool_read("scan_path", "Scan a folder with optional cache refresh.", scan_schema, "Scan path"),
+        tool_read("largest_entries", "Largest folders/files under a path.", largest_schema, "Largest entries"),
+        tool_read("cleanup_candidates", "Rebuildable caches and similar paths.", cleanup_schema, "Cleanup candidates"),
+        tool_read("volume_space", "Free/total space for a path.", path_schema, "Volume space"),
+        tool_read("list_snapshots", "List persisted scan snapshots.", mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"}}}"#)?, "List snapshots"),
+        tool_read(
+            "changes_since",
+            "Compare current scan against a stored snapshot.",
+            mcp.Schema.parse(
+                r#"{"type":"object","properties":{"path":{"type":"string"},"since":{"type":"string"},"limit":{"type":"integer"},"min_delta_bytes":{"type":"integer"},"refresh":{"type":"boolean"}},"required":["path"]}"#,
+            )?,
+            "Changes since",
+        ),
+        tool_read(
+            "disk_status",
+            "Volume capacity, swap, and local snapshot count.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"},"warn_free_bytes":{"type":"integer"}}}"#)?,
+            "Disk status",
+        ),
+        tool_read("reclaim_estimate", "Ranked reclaim opportunities.", mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"},"refresh":{"type":"boolean"}},"required":["path"]}"#)?, "Reclaim estimate"),
+        tool_read(
+            "list_local_snapshots",
+            "List tmutil local snapshots (macOS).",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"volume":{"type":"string"}}}"#)?,
+            "List local snapshots",
+        ),
+    ]
+    if launch.allow_delete {
+        tools.push(tool_read(
+            "plan_cleanup",
+            "Validate cleanup items and mint a short-lived plan_id.",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"string"}},"method":{"type":"string"}},"required":["items"]}"#)?,
+            "Plan cleanup",
+        ))
+        tools.push(tool_destructive(
+            "apply_cleanup",
+            "Execute a plan after exact confirm phrase.",
+            mcp.Schema.parse(
+                r#"{"type":"object","properties":{"plan_id":{"type":"string"},"confirm":{"type":"string"},"method":{"type":"string"}},"required":["plan_id","confirm"]}"#,
+            )?,
+            "Apply cleanup",
+        ))
+        if launch.allow_snapshot_delete {
+            tools.push(tool_destructive(
+                "delete_local_snapshot",
+                "Delete one com.apple.TimeMachine local snapshot after plan_cleanup (date + plan_id + confirm).",
+                mcp.Schema.parse(
+                    r#"{"type":"object","properties":{"date":{"type":"string"},"plan_id":{"type":"string"},"confirm":{"type":"string"}},"required":["date","plan_id","confirm"]}"#,
+                )?,
+                "Delete local snapshot",
+            ))
+        }
+    }
+    mcp.Catalog.new(tools: move tools)?
+}
+
+fn tool_read(move name: str, move desc: str, move schema: mcp.Schema, move title: str) -> mcp.Tool {
+    mcp.Tool.with_annotations(
+        mcp.Tool.with_title(mcp.Tool.new(move name, move desc, move schema), move title),
+        read_only_annotations(),
+    )
+}
+
+fn tool_destructive(move name: str, move desc: str, move schema: mcp.Schema, move title: str) -> mcp.Tool {
+    mcp.Tool.with_annotations(
+        mcp.Tool.with_title(mcp.Tool.new(move name, move desc, move schema), move title),
+        destructive_annotations(),
+    )
+}

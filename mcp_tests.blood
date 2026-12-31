@@ -1,0 +1,602 @@
+/// Tests for MCP confinement and protocol wiring.
+namespace leech
+
+test "automation roots reject paths outside the grant" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let dir = std.r#test.TempDir.with_prefix("leech-mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/inside")?
+        let roots = ReadRoots.new()
+        assert ReadRoots.add(mut roots, "$root/inside") is .Ok(_)
+        assert ReadRoots.allows(roots, "$root/inside")
+        assert !ReadRoots.allows(roots, "$root/outside")
+        assert !ReadRoots.allows(roots, "/etc")
+        assert !ReadRoots.allows(ReadRoots.new(), root)
+    }
+}
+
+test "automation roots reject dotdot in the path" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let dir = std.r#test.TempDir.with_prefix("leech-mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let roots = ReadRoots.new()
+        assert ReadRoots.add(mut roots, root) is .Ok(_)
+        assert ReadRoots.resolve(roots, "$root/../..") is .Err(_)
+    }
+}
+
+test "MCP demo transcript lines for initialize and tools/list" {
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let catalog = build_mcp_catalog(launch)?
+    let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"demo","version":"1"}}}"#
+    let _ = session.feed(init)
+    let lines = std.bytes.Bytes.new()
+    for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())); lines.push_str("\n") }
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())); lines.push_str("\n") }
+    let text = lines.into_str_lossy()
+    assert text.contains("serverInfo") || text.contains("protocolVersion")
+    assert text.contains("agent_folders")
+}
+
+test "MCP session accepts initialize and tools/list" {
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let catalog = build_mcp_catalog(launch)?
+    let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#
+    let _ = session.feed(init)
+    let boot = session.take_outbound()
+    assert !boot.is_empty()
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#
+    let _ = session.feed(list)
+    let replies = session.take_outbound()
+    assert !replies.is_empty()
+}
+
+test "scan_disk reports a small fixture tree" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-mcp")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.write("$root/hello.txt", Vec.filled<u8>(50_000, 1))?
+        let report = scan_disk(root, 1)
+        assert report.files >= 1 && report.total_bytes >= 50_000
+    }
+}
+
+test "launchd plist contains program arguments" {
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let plist = launchd_plist(launch, "/usr/local/bin/leech")
+    assert plist.len() > 50
+    assert plist.contains("plist")
+    assert plist.contains("mcp")
+}
+
+test "list_local_snapshots is always in the catalog without delete flags" {
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let catalog = build_mcp_catalog(launch)?
+    let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+    let _ = session.take_outbound()
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    let lines = std.bytes.Bytes.new()
+    for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())) }
+    let text = lines.into_str_lossy()
+    assert text.contains("list_local_snapshots")
+    assert !text.contains("delete_local_snapshot")
+}
+
+test "MCP tools/list marks read-only hints" {
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let catalog = build_mcp_catalog(launch)?
+    let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+    let _ = session.take_outbound()
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    let lines = std.bytes.Bytes.new()
+    for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())) }
+    let text = lines.into_str_lossy()
+    assert text.contains("readOnlyHint") || text.contains("read_only_hint")
+    assert text.contains("agent_folders")
+    assert !text.contains("apply_cleanup")
+}
+
+test "HTTP bearer auth rejects missing and wrong tokens" {
+    assert !http_authorized(.None, "secret")
+    assert !http_authorized(.Some("Bearer wrong"), "secret")
+    assert http_authorized(.Some("Bearer secret"), "secret")
+    assert secrets_equal("secret", "secret")
+    assert !secrets_equal("secret", "secree")
+}
+
+test "parse_tmutil_listlocalsnapshots ignores noise and classifies rows" {
+    let sample = "Snapshots for volume group containing disk /\ncom.apple.TimeMachine.2024-01-15-120000.local\ncom.apple.os.update-ABC\nSnapshots for disk /\n"
+    let rows = parse_tmutil_listlocalsnapshots(sample)
+    assert rows.len() == 2
+    let mut_tm: Option<LocalSnapshot> = .None
+    let mut_upd: Option<LocalSnapshot> = .None
+    for r in rows {
+        if r.kind == "timemachine" { mut_tm = .Some(r.clone()) }
+        if r.kind == "os.update" { mut_upd = .Some(r.clone()) }
+    }
+    let tm = mut_tm ?? { assert false; return }
+    let upd = mut_upd ?? { assert false; return }
+    assert tm.deletable
+    assert tm.date == "2024-01-15T12:00:00"
+    assert !upd.deletable
+}
+
+test "plan_cleanup exposes stable items_digest and plan expiry message" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-plan-digest")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.write("$root/x.bin", std.bytes.Bytes.zeroed(1000).into_vec())?
+        let write = WriteRoots.new()
+        assert WriteRoots.add(mut write, root) is .Ok(_)
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write,
+            state_dir: "$root/state",
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+            plan_ttl_secs: 60,
+        }
+        let path = "$root/x.bin"
+        let now: u32 = 1_800_000_000
+        let (r1, s1) = plan_cleanup(launch, PlanStore { plans: [] }, ScanCache {}, [path.clone()], "trash", now, .Real)
+        let (plan1, store1) = match r1 {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert plan1.items_digest != ""
+        let (r2, _) = plan_cleanup(launch, move store1, ScanCache {}, [path], "trash", now, .Real)
+        let (plan2, store2) = match r2 {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        assert plan1.items_digest == plan2.items_digest
+        match apply_cleanup(launch, move store2, plan1.plan_id, plan1.confirm_phrase, false, now + 120, .Real) {
+            .Err(msg) => assert msg == PLAN_EXPIRED_MSG
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "largest_entries kind both at depth 1 does not duplicate folder file sizes" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-largest-depth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.write("$root/sub/only.o", std.bytes.Bytes.zeroed(2_000_000).into_vec())?
+        let (d, _) = finish_scan_disk(root, 1_900_000_000)
+        let scope = 0
+        let rows = largest_entries(d, scope, 10, true, true, 1, 1)
+        let paths: Set<str> = Set.new()
+        for r in rows {
+            assert paths.insert(r.path.clone())
+        }
+        assert rows.len() == 1
+    }
+}
+
+test "scan cache avoids a second filesystem scan" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-scan-cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.write("$root/file.bin", std.bytes.of_str("data"))?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let read = ReadRoots.new()
+        assert ReadRoots.add(mut read, root) is .Ok(_)
+        let launch = McpLaunch {
+            read,
+            write: WriteRoots.new(),
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: false,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+            cache_ttl_secs: 900,
+            cache_max_entries: 16,
+            cache_max_bytes: DEFAULT_MCP_CACHE_MAX_BYTES,
+        }
+        let now: u32 = 2_100_000_000
+        let (r1, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, false, now)
+        assert r1 is .Ok(_) && c1.scans_started == 1
+        let (r2, c2) = acquire_scan(move c1, launch, launch.read, launch.state_dir, root, false, now)
+        assert c2.scans_started == 1
+        match r2 {
+            .Ok(acq) => assert acq.from_cache
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "scan cache honors refresh and TTL" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-scan-cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.write("$root/a", std.bytes.of_str("a"))?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let read = ReadRoots.new()
+        assert ReadRoots.add(mut read, root) is .Ok(_)
+        let launch = McpLaunch {
+            read,
+            write: WriteRoots.new(),
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: false,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+            cache_ttl_secs: 60,
+            cache_max_entries: 16,
+            cache_max_bytes: DEFAULT_MCP_CACHE_MAX_BYTES,
+        }
+        let now: u32 = 2_100_000_000
+        let (_, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, false, now)
+        let (_, c2) = acquire_scan(move c1, launch, launch.read, launch.state_dir, root, true, now)
+        assert c2.scans_started == 2
+        let (_, c3) = acquire_scan(move c2, launch, launch.read, launch.state_dir, root, false, now + 61)
+        assert c3.scans_started == 3
+    }
+}
+
+test "scan cache serves subpaths from an ancestor entry" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-scan-cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.write("$root/sub/x", std.bytes.of_str("x"))?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let read = ReadRoots.new()
+        assert ReadRoots.add(mut read, root) is .Ok(_)
+        let launch = McpLaunch {
+            read,
+            write: WriteRoots.new(),
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: false,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let now: u32 = 2_100_000_000
+        let (_, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, false, now)
+        let (r2, c2) = acquire_scan(move c1, launch, launch.read, launch.state_dir, "$root/sub", false, now)
+        assert c2.scans_started == 1
+        match r2 {
+            .Ok(acq) => assert acq.from_cache && acq.scope != 0
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "McpState plan store persists between plan_cleanup and apply_cleanup" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-http-plan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/junk")?
+        std.sys.Fs.write("$root/junk/a.txt", std.bytes.of_str("x"))?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let read = ReadRoots.new()
+        assert ReadRoots.add(mut read, root) is .Ok(_)
+        let write = WriteRoots.new()
+        assert WriteRoots.add(mut write, root) is .Ok(_)
+        let launch = McpLaunch {
+            read,
+            write,
+            state_dir,
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let mut_state = McpState.new(launch)
+        let now: u32 = 1_700_000_000
+        let items: Vec<str> = ["$root/junk"]
+        let (plan_res, _) = plan_cleanup(mut_state.launch, move mut_state.plans, ScanCache {}, items, "trash", now, .Real)
+        match plan_res {
+            .Ok((plan, store)) => {
+                mut_state.plans = store
+                assert mut_state.plans.plans.len() == 1
+                assert plan.confirm_phrase.starts_with("MOVE")
+                match apply_cleanup(mut_state.launch, move mut_state.plans, plan.plan_id, plan.confirm_phrase, false, now, .Real) {
+                    .Ok((_, store2)) => { mut_state.plans = store2 }
+                    .Err(_) => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+        assert !(std.sys.Fs.exists("$root/junk/a.txt") ?? false)
+    }
+}
+
+test "scan cache stays usable when max-bytes budget is tiny" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-cache-bytes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.Fs.write("$root/sub/big.bin", std.bytes.Bytes.zeroed(5_000_000).into_vec())?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let read = ReadRoots.new()
+        assert ReadRoots.add(mut read, root) is .Ok(_)
+        let launch = McpLaunch {
+            read,
+            write: WriteRoots.new(),
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: false,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+            cache_ttl_secs: 900,
+            cache_max_entries: 16,
+            cache_max_bytes: 1,
+        }
+        let now: u32 = 2_100_000_000
+        let (r1, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, false, now)
+        match r1 {
+            .Ok(acq) => {
+                let (checkout, c2) = checkout_scan(move c1, move acq)
+                assert checkout is .Ok(_)
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "plan_cleanup uses recursive directory size and rejects permanent delete without flag" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-plan-size")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/a/b")?
+        std.sys.Fs.write("$root/a/b/big.bin", std.bytes.Bytes.zeroed(1_000_000).into_vec())?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let write = WriteRoots.new()
+        assert WriteRoots.add(mut write, root) is .Ok(_)
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write,
+            state_dir,
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let now: u32 = 1_700_000_100
+        let items: Vec<str> = ["$root/a/b"]
+        let (ok, _) = plan_cleanup(launch, PlanStore { plans: [] }, ScanCache {}, items, "trash", now, .Real)
+        match ok {
+            .Ok((plan, _)) => assert plan.items[0].bytes > 500_000
+            .Err(_) => assert false
+        }
+        let (denied, _) = plan_cleanup(launch, PlanStore { plans: [] }, ScanCache {}, items, "delete", now, .Real)
+        assert denied is .Err(_)
+    }
+}
+
+test "list_snapshots stdio tools/call accepts arguments {}" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-list-snaps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let read = ReadRoots.new()
+        assert ReadRoots.add(mut read, root) is .Ok(_)
+        let launch = McpLaunch {
+            read,
+            write: WriteRoots.new(),
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: false,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let catalog = build_mcp_catalog(launch)?
+        let config = mcp.Session.Config.new("leech", "test")
+        let session = mcp.Session.new(move config, move catalog)?
+        let mut_state = McpState.new(launch)
+        let _ = session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+        let _ = session.take_outbound()
+        let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        let tool_ev = session.feed(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_snapshots","arguments":{}}}"#)
+        match tool_ev {
+            .Some(.CallTool(call)) => {
+                assert call.arguments_raw == "{}"
+                let out = dispatch_tool(mut mut_state, call)
+                assert !mcp.Tool.Result.is_error(out)
+                let _ = session.reply_tool(call.id, move out)
+            }
+            _ => assert false
+        }
+        let lines = std.bytes.Bytes.new()
+        for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())) }
+        let text = lines.into_str_lossy()
+        assert !text.contains("expected a JSON object")
+        assert text.contains("snapshots")
+    }
+}
+
+test "largest_entries on cached subpath lists only that subtree" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-cache-subpath")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/ccache/sub")?
+        std.sys.Fs.make_dir_all("$root/Google")?
+        std.sys.Fs.write("$root/ccache/sub/big.bin", std.bytes.Bytes.zeroed(800_000).into_vec())?
+        std.sys.Fs.write("$root/Google/ignored.bin", std.bytes.Bytes.zeroed(900_000).into_vec())?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let read = ReadRoots.new()
+        assert ReadRoots.add(mut read, root) is .Ok(_)
+        let launch = McpLaunch {
+            read,
+            write: WriteRoots.new(),
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: false,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let now: u32 = 2_100_000_010
+        let (_, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, false, now)
+        let (r2, c2) = acquire_scan(move c1, launch, launch.read, launch.state_dir, "$root/ccache", false, now)
+        match r2 {
+            .Ok(acq) => {
+                assert acq.from_cache
+                let scope = acq.scope
+                let (taken, _) = checkout_scan(move c2, move acq)
+                let entry = match taken {
+                    .Ok(v) => v
+                    .Err(_) => { assert false; return }
+                }
+                let rows = largest_entries(entry.disk, scope, 10, true, false, 1, 1)
+                assert rows.len() >= 1
+                assert rows[0].path.contains("ccache")
+                for row in rows {
+                    assert row.path.contains("ccache")
+                    assert !row.path.contains("Google")
+                }
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "plan_cleanup on a file uses lstat size" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-plan-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.write("$root/alone.bin", std.bytes.Bytes.zeroed(2_000_000).into_vec())?
+        let write = WriteRoots.new()
+        assert WriteRoots.add(mut write, root) is .Ok(_)
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write,
+            state_dir: "$root/state",
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let now: u32 = 1_700_000_300
+        let items: Vec<str> = ["$root/alone.bin"]
+        let (ok, _) = plan_cleanup(launch, PlanStore { plans: [] }, ScanCache {}, items, "trash", now, .Real)
+        match ok {
+            .Ok((plan, _)) => {
+                assert !plan.items[0].is_directory
+                assert plan.items[0].bytes >= 2_000_000
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "apply_cleanup skips a file changed since plan" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-plan-file-stale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let file_path = "$root/target.bin"
+        std.sys.Fs.write(file_path, std.bytes.Bytes.zeroed(2_000_000).into_vec())?
+        let write = WriteRoots.new()
+        assert WriteRoots.add(mut write, root) is .Ok(_)
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write,
+            state_dir: "$root/state",
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let now: u32 = 1_700_000_400
+        let items: Vec<str> = [file_path.clone()]
+        let (plan_res, _) = plan_cleanup(launch, PlanStore { plans: [] }, ScanCache {}, items, "trash", now, .Real)
+        let (plan, store) = match plan_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        let prev = std.sys.Fs.read(file_path) ?? []
+        let grown = std.bytes.Bytes.new()
+        grown.push_bytes(prev.view_of())
+        grown.push_bytes(std.bytes.Bytes.zeroed(1000).view_of())
+        std.sys.Fs.write(file_path, grown.into_vec())?
+        let _ = try { std.tasks.sleep(std.time.millis(1100))? } catch { std.tasks.Cancelled { .. } => () }
+        match apply_cleanup(launch, move store, plan.plan_id, plan.confirm_phrase, false, now, .Real) {
+            .Ok((out, _)) => {
+                assert out.moved_bytes == 0
+                assert !out.items[0].ok
+                assert out.items[0].message == "changed since plan"
+                assert std.sys.Fs.exists(file_path) ?? false
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "apply_cleanup skips items changed since plan and logs audit" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-plan-stale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/stale")?
+        std.sys.Fs.write("$root/stale/a.txt", std.bytes.of_str("a"))?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let write = WriteRoots.new()
+        assert WriteRoots.add(mut write, root) is .Ok(_)
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write,
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let now: u32 = 1_700_000_200
+        let items: Vec<str> = ["$root/stale"]
+        let (plan_res, _) = plan_cleanup(launch, PlanStore { plans: [] }, ScanCache {}, items, "trash", now, .Real)
+        let (plan, store) = match plan_res {
+            .Ok(v) => v
+            .Err(_) => { assert false; return }
+        }
+        std.sys.Fs.write("$root/stale/a.txt", std.bytes.Bytes.zeroed(2_000_000).into_vec())?
+        match apply_cleanup(launch, move store, plan.plan_id, plan.confirm_phrase, false, now, .Real) {
+            .Ok((out, _)) => {
+                assert out.moved_bytes == 0
+                assert out.items.len() == 1
+                assert !out.items[0].ok
+                assert out.items[0].message == "changed since plan"
+                assert std.sys.Fs.exists("$root/stale") ?? false
+                let audit = std.sys.Fs.read("$state_dir/audit.jsonl") ?? []
+                assert audit.len() > 0
+            }
+            .Err(_) => assert false
+        }
+    }
+}

@@ -1,0 +1,641 @@
+/// Read-only automation: confinement roots and disk scans for MCP agents.
+namespace leech
+
+pub const MCP_VERSION: str = "0.1.11"
+
+/// Roots granted by `--automation-read-root`. With none, no path may be scanned.
+pub struct ReadRoots { pub roots: Vec<str> = [] }
+
+pub fn ReadRoots.new() -> ReadRoots { ReadRoots {} }
+
+pub fn ReadRoots.is_empty(r: ReadRoots) -> bool { r.roots.is_empty() }
+
+/// Registers a directory after normalizing and resolving symlinks.
+pub fn ReadRoots.add(mut r: ReadRoots, path: str) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let resolved = resolve_root(path)?
+    if r.roots.contains(resolved.clone()) { return .Ok(resolved) }
+    r.roots.push(resolved.clone())
+    .Ok(resolved)
+}
+
+/// Roots granted by `--automation-write-root` for destructive maintenance tools.
+pub struct WriteRoots { pub roots: Vec<str> = [] }
+
+pub fn WriteRoots.new() -> WriteRoots { WriteRoots {} }
+
+pub fn WriteRoots.add(mut w: WriteRoots, path: str) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let resolved = resolve_root(path)?
+    if w.roots.contains(resolved.clone()) { return .Ok(resolved) }
+    w.roots.push(resolved.clone())
+    .Ok(resolved)
+}
+
+pub fn WriteRoots.allows(w: WriteRoots, path: str) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    if w.roots.is_empty() { return false }
+    match resolve_scan_path(ReadRoots { roots: w.roots.clone() }, path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Launch configuration for `leech mcp` (stdio or HTTP).
+pub struct McpLaunch {
+    pub read: ReadRoots
+    pub write: WriteRoots
+    pub state_dir: str
+    pub protect: Vec<str>
+    pub allow_delete: bool
+    pub allow_permanent_delete: bool
+    pub allow_snapshot_delete: bool
+    pub http_bind: Option<str> = .None
+    pub token_file: Option<str> = .None
+    pub print_launchd: bool = false
+    /// In-process scan cache TTL (`leech mcp --cache-ttl`, seconds).
+    pub cache_ttl_secs: u32 = DEFAULT_MCP_CACHE_TTL_SECS
+    pub cache_max_entries: u64 = DEFAULT_MCP_CACHE_MAX_ENTRIES
+    pub cache_max_bytes: u64 = DEFAULT_MCP_CACHE_MAX_BYTES
+    pub plan_ttl_secs: u32 = DEFAULT_MCP_PLAN_TTL_SECS
+}
+
+pub const DEFAULT_MCP_CACHE_TTL_SECS: u32 = 900
+pub const DEFAULT_MCP_CACHE_MAX_ENTRIES: u64 = 16
+pub const DEFAULT_MCP_CACHE_MAX_BYTES: u64 = 8_000_000_000
+pub const DEFAULT_MCP_PLAN_TTL_SECS: u32 = 1800
+
+pub fn McpLaunch.clone_for_http(l: McpLaunch) -> McpLaunch {
+    let read_roots: Vec<str> = []
+    for p in l.read.roots { read_roots.push(p.clone()) }
+    let write_roots: Vec<str> = []
+    for p in l.write.roots { write_roots.push(p.clone()) }
+    let protect_copy: Vec<str> = []
+    for p in l.protect { protect_copy.push(p.clone()) }
+    McpLaunch {
+        read: ReadRoots { roots: read_roots },
+        write: WriteRoots { roots: write_roots },
+        state_dir: l.state_dir.clone(),
+        protect: protect_copy,
+        allow_delete: l.allow_delete,
+        allow_permanent_delete: l.allow_permanent_delete,
+        allow_snapshot_delete: l.allow_snapshot_delete,
+        http_bind: l.http_bind.clone(),
+        token_file: l.token_file.clone(),
+        print_launchd: l.print_launchd,
+        cache_ttl_secs: l.cache_ttl_secs,
+        cache_max_entries: l.cache_max_entries,
+        cache_max_bytes: l.cache_max_bytes,
+        plan_ttl_secs: l.plan_ttl_secs,
+    }
+}
+
+pub fn McpLaunch.read_only_demo() -> McpLaunch needs { std.sys.Env } {
+    McpLaunch {
+        read: ReadRoots.new(),
+        write: WriteRoots.new(),
+        state_dir: default_mcp_state_dir(),
+        protect: default_protect_paths(),
+        allow_delete: false,
+        allow_permanent_delete: false,
+        allow_snapshot_delete: false,
+    }
+}
+
+pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let read = ReadRoots.new()
+    let write = WriteRoots.new()
+    let protect: Vec<str> = default_protect_paths()
+    let state_dir_slot = ""
+    let http_bind_slot: Option<str> = .None
+    let token_file_slot: Option<str> = .None
+    let allow_delete_flag = false
+    let allow_permanent_delete_flag = false
+    let allow_snapshot_delete_flag = false
+    let print_launchd_flag = false
+    let cache_ttl_slot: u32 = DEFAULT_MCP_CACHE_TTL_SECS
+    let cache_max_entries_slot: u64 = DEFAULT_MCP_CACHE_MAX_ENTRIES
+    let cache_max_bytes_slot: u64 = DEFAULT_MCP_CACHE_MAX_BYTES
+    let plan_ttl_slot: u32 = DEFAULT_MCP_PLAN_TTL_SECS
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--headless" { i += 1; continue }
+        if flag == "--print-launchd-plist" { print_launchd_flag = true; i += 1; continue }
+        if flag == "--allow-delete" { allow_delete_flag = true; i += 1; continue }
+        if flag == "--allow-permanent-delete" { allow_permanent_delete_flag = true; i += 1; continue }
+        if flag == "--allow-snapshot-delete" { allow_snapshot_delete_flag = true; i += 1; continue }
+        if flag == "--automation-read-root" {
+            if i + 1 >= args.len() { return .Err("missing value for --automation-read-root") }
+            i += 1
+            match ReadRoots.add(mut read, args[i]) {
+                .Ok(_) => { i += 1; continue }
+                .Err(problem) => return .Err(problem)
+            }
+        }
+        if flag == "--automation-write-root" {
+            if i + 1 >= args.len() { return .Err("missing value for --automation-write-root") }
+            i += 1
+            match WriteRoots.add(mut write, args[i]) {
+                .Ok(_) => { i += 1; continue }
+                .Err(problem) => return .Err(problem)
+            }
+        }
+        if flag == "--state-dir" {
+            if i + 1 >= args.len() { return .Err("missing value for --state-dir") }
+            i += 1
+            state_dir_slot = args[i].clone()
+            i += 1
+            continue
+        }
+        if flag == "--protect" {
+            if i + 1 >= args.len() { return .Err("missing value for --protect") }
+            i += 1
+            match resolve_root(args[i]) {
+                .Ok(p) => { protect.push(p); i += 1; continue }
+                .Err(problem) => return .Err(problem)
+            }
+        }
+        if flag == "--http" {
+            if i + 1 >= args.len() { return .Err("missing value for --http") }
+            i += 1
+            http_bind_slot = .Some(args[i].clone())
+            i += 1
+            continue
+        }
+        if flag == "--token-file" {
+            if i + 1 >= args.len() { return .Err("missing value for --token-file") }
+            i += 1
+            token_file_slot = .Some(args[i].clone())
+            i += 1
+            continue
+        }
+        if flag == "--cache-ttl" {
+            if i + 1 >= args.len() { return .Err("missing value for --cache-ttl") }
+            i += 1
+            let secs = std.num.parse_u64(args[i]) ?? return .Err("invalid --cache-ttl (seconds)")
+            if secs == 0 || secs > 4_294_967_295 { return .Err("invalid --cache-ttl") }
+            cache_ttl_slot = secs.to_u32()
+            i += 1
+            continue
+        }
+        if flag == "--cache-max-entries" {
+            if i + 1 >= args.len() { return .Err("missing value for --cache-max-entries") }
+            i += 1
+            cache_max_entries_slot = std.num.parse_u64(args[i]) ?? return .Err("invalid --cache-max-entries")
+            i += 1
+            continue
+        }
+        if flag == "--cache-max-bytes" {
+            if i + 1 >= args.len() { return .Err("missing value for --cache-max-bytes") }
+            i += 1
+            cache_max_bytes_slot = std.num.parse_u64(args[i]) ?? return .Err("invalid --cache-max-bytes")
+            i += 1
+            continue
+        }
+        if flag == "--plan-ttl" {
+            if i + 1 >= args.len() { return .Err("missing value for --plan-ttl") }
+            i += 1
+            let secs = std.num.parse_u64(args[i]) ?? return .Err("invalid --plan-ttl (seconds)")
+            if secs == 0 || secs > 4_294_967_295 { return .Err("invalid --plan-ttl") }
+            plan_ttl_slot = secs.to_u32()
+            i += 1
+            continue
+        }
+        return .Err("unknown flag: $flag")
+    }
+    if allow_permanent_delete_flag && !allow_delete_flag { return .Err("--allow-permanent-delete requires --allow-delete") }
+    if http_bind_slot is .Some(_) && token_file_slot is .None { return .Err("HTTP mode requires --token-file") }
+    let state_dir = if state_dir_slot == "" { default_mcp_state_dir() } else { state_dir_slot }
+    .Ok(McpLaunch {
+        read,
+        write,
+        state_dir,
+        protect,
+        allow_delete: allow_delete_flag,
+        allow_permanent_delete: allow_permanent_delete_flag,
+        allow_snapshot_delete: allow_snapshot_delete_flag,
+        http_bind: http_bind_slot,
+        token_file: token_file_slot,
+        print_launchd: print_launchd_flag,
+        cache_ttl_secs: cache_ttl_slot,
+        cache_max_entries: cache_max_entries_slot,
+        cache_max_bytes: cache_max_bytes_slot,
+        plan_ttl_secs: plan_ttl_slot,
+    })
+}
+
+pub fn default_protect_paths() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home == "" { return [] }
+    [
+        std.path.join(home, "Library/Containers"),
+        std.path.join(home, "Library/Group Containers"),
+        std.path.join(home, "Library/Developer/CoreSimulator"),
+    ]
+}
+
+/// Parses legacy `leech mcp` read roots only.
+pub fn ReadRoots.parse_mcp_flags(args: [str]) -> Result<ReadRoots, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    match McpLaunch.parse(args) {
+        .Ok(l) => .Ok(l.read)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// True when `path` is absolute, free of `..`, resolves inside a granted root, and exists.
+pub fn ReadRoots.allows(r: ReadRoots, path: str) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    if r.roots.is_empty() { return false }
+    match resolve_scan_path(r, path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// The canonical scan path when allowed.
+pub fn ReadRoots.resolve(r: ReadRoots, path: str) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    if r.roots.is_empty() { return .Err("no automation read roots; pass --automation-read-root DIR") }
+    resolve_scan_path(r, path)
+}
+
+fn resolve_scan_path(r: ReadRoots, path: str) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let abs = absolute_path(path)?
+    if path_has_dotdot(abs) { return .Err("path must not contain ..") }
+    let canon = canonical_path(abs)?
+    for root in r.roots {
+        if under_root(canon, root) && (std.sys.Fs.exists(canon) ?? false) { return .Ok(canon) }
+    }
+    .Err("path is outside the granted read roots")
+}
+
+fn resolve_root(path: str) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let abs = absolute_path(path)?
+    if path_has_dotdot(abs) { return .Err("root must not contain ..") }
+    let canon = canonical_path(abs)?
+    if !(std.sys.Fs.exists(canon) ?? false) { return .Err("root does not exist: $canon") }
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(canon, mut st) != 0 || (std.sys.stat_mode(st) & 0xF000) != 0x4000 {
+        return .Err("root is not a directory: $canon")
+    }
+    .Ok(canon)
+}
+
+fn absolute_path(path: str) -> Result<str, str> needs { std.sys.FsSys, std.sys.Env } {
+    if std.os.target_os() == 2 {
+        let cwd = try { std.sys.cwd()? } catch { std.sys.IoError { .. } => return .Err("cannot read working directory") }
+        let full = if path.contains(":") || path.starts_with("\\\\") { path.clone() } else { windows_root(path, cwd) }
+        if full.is_empty() { return .Err("invalid path") }
+        return .Ok(full)
+    }
+    if path.starts_with("/") { return .Ok(std.path.normalize(path)) }
+    let pwd = std.sys.Env.var("PWD") ?? "/"
+    .Ok(std.path.normalize(std.path.join(pwd, path)))
+}
+
+fn path_has_dotdot(path: str) -> bool {
+    for part in path.split("/") { if part == ".." { return true } }
+    false
+}
+
+fn under_root(path: str, root: str) -> bool {
+    let (p, r) = (strip_slash(path), strip_slash(root))
+    if p.len < r.len() { return false }
+    if p == r { return true }
+    if !p.starts_with("$r/") { return false }
+    true
+}
+
+fn strip_slash(path: str) -> str {
+    if path.len > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+}
+
+fn canonical_path(path: str) -> Result<str, str> needs { std.os.Libc } {
+    if std.os.target_os() == 2 { return .Ok(std.path.normalize(path)) }
+    if resolve_linux_path(path, true) is .Some(real) { return .Ok(real) }
+    .Ok(std.path.normalize(path))
+}
+
+fn resolve_linux_path(path: str, follow_final: bool) -> Option<str> needs { std.os.Libc } {
+    try {
+        let dir = std.os.DirFd.open_path_bytes(path, follow_final)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let proc = std.os.DirFd.open_dir("/proc/self/fd")?
+        defer std.os.DirFd.close_quiet(move proc)
+        let raw = std.bytes.Bytes.zeroed(4096)
+        let n = { let into: [u8] = raw.slice_mut(0, 4096); proc.borrow_dir().readlinkat("${dir.raw_fd()}", mut into)? }
+        if n == 4096 { return .None }
+        let resolved = std.text.from_utf8_slice(raw.view_range(0, n))?
+        if !resolved.starts_with("/") || resolved.ends_with(" (deleted)") { .None } else { .Some(resolved) }
+    } catch { std.os.Errno { .. } => .None, std.Malformed { .. } => .None }
+}
+
+@derive(std.Json)
+pub struct DiskScanSummary {
+    pub path: str
+    pub total_bytes: u64
+    pub bloat_bytes: u64
+    pub files: u64
+    pub nodes: u64
+    pub denied: u64
+    pub skipped: u64
+    pub incomplete: bool
+    pub scan_ms: u64
+    pub cleanup_estimate_bytes: u64
+    pub trash_estimate_bytes: u64
+}
+
+/// Scans `root` the same way as `leech ROOT --time`, without a window.
+pub fn scan_disk(root: str, now: u32) -> DiskScanSummary needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Env } {
+    let scan_root = real_root(root)
+    let d = Disk.new(scan_root, now)
+    let scan = Scan.new()
+    scan.linux_environment()
+    defer (move scan).close()
+    let start = std.perf.now_ns()
+    scope {
+        let reader = fork { scan.run(scan_root) }
+        while scan.merge_into(mut d, 1_000_000_000) { let _ = try { std.tasks.sleep(std.time.millis(2))? } catch { std.tasks.Cancelled { .. } => break } }
+        reader.join_ok()
+    }
+    d.finish()
+    let scan_ms = (std.perf.now_ns() - start) / 1_000_000
+    let (cleanup, trash) = menu_estimate(d)
+    DiskScanSummary {
+        path: root.clone(),
+        total_bytes: d.bytes(0),
+        bloat_bytes: d.bloat(0),
+        files: d.files,
+        nodes: d.nodes.len(),
+        denied: d.denied,
+        skipped: d.skipped,
+        incomplete: d.nodes[0].incomplete,
+        scan_ms,
+        cleanup_estimate_bytes: cleanup,
+        trash_estimate_bytes: trash,
+    }
+}
+
+fn menu_estimate(d: Disk) -> (u64, u64) {
+    let (cleanup, trash) = (0u64, 0u64)
+    for it in d.items {
+        if it.gone || it.inspect_only { continue }
+        if it.kind.drains() { cleanup += d.bytes(it.node) }
+        else if it.kind == .Trash { trash += d.bytes(it.node) }
+    }
+    (cleanup, trash)
+}
+
+@derive(std.Json)
+pub struct EntryRow {
+    pub path: str
+    pub bytes: u64
+    pub size: str
+    pub modified_unix: u32
+    pub directory: bool
+}
+
+/// Largest folders/files under a finished `Disk` at `scope` (0 = scan root).
+/// `depth` is how many directory levels below `scope` to include (default 1 = direct children).
+pub fn largest_entries(d: Disk, scope: u32, limit: u64, folders: bool, files: bool, min_bytes: u64, depth: u64) -> Vec<EntryRow> {
+    let cap = std.num.max(limit, 1)
+    let root = scope
+    let levels = if depth == 0 { 1 } else { depth }
+    let best: Vec<EntryRow> = []
+    if folders { collect_folders_within_depth(d, root, levels, cap, min_bytes, mut best) }
+    if files { collect_files_within_depth(d, root, levels, cap, min_bytes, mut best) }
+    best.sort_by { (a: EntryRow, b: EntryRow) -> Ordering => b.bytes.cmp(a.bytes) }
+    if best.len() > cap { best.truncate(cap) }
+    best
+}
+
+fn collect_folders_within_depth(d: Disk, node: u32, depth_left: u64, cap: u64, min_bytes: u64, mut out: Vec<EntryRow>) {
+    if depth_left == 0 { return }
+    let child = d.nodes[node.to_u64()].first
+    while child != NONE {
+        if d.is_dir(child) {
+            let bytes = d.bytes(child)
+            if bytes >= min_bytes { push_row(d, child, mut out, cap) }
+            if depth_left > 1 { collect_folders_within_depth(d, child, depth_left - 1, cap, min_bytes, mut out) }
+        }
+        child = d.nodes[child.to_u64()].next
+    }
+}
+
+fn collect_files_within_depth(d: Disk, node: u32, depth_left: u64, cap: u64, min_bytes: u64, mut out: Vec<EntryRow>) {
+    if depth_left == 0 { return }
+    let child = d.nodes[node.to_u64()].first
+    while child != NONE {
+        if d.is_dir(child) {
+            if depth_left > 1 { collect_files_within_depth(d, child, depth_left - 1, cap, min_bytes, mut out) }
+        } else {
+            let bytes = d.bytes(child)
+            if bytes >= min_bytes { push_row(d, child, mut out, cap) }
+        }
+        child = d.nodes[child.to_u64()].next
+    }
+}
+
+fn push_row(d: Disk, node: u32, mut out: Vec<EntryRow>, cap: u64) {
+    let row = EntryRow {
+        path: d.path(node).clone(),
+        bytes: d.bytes(node),
+        size: size_text(d.bytes(node)),
+        modified_unix: d.nodes[node.to_u64()].newest,
+        directory: d.is_dir(node),
+    }
+    out.push(row)
+    out.sort_by { (a: EntryRow, b: EntryRow) -> Ordering => b.bytes.cmp(a.bytes) }
+    if out.len() > cap { out.truncate(cap) }
+}
+
+@derive(std.Json)
+pub struct CleanupRow {
+    pub path: str
+    pub bytes: u64
+    pub size: str
+    pub category: str
+    pub reason: str
+    pub age_days: u64
+    pub matched: bool
+    pub removable: bool
+    pub inspect_only: bool
+    pub worktree: bool
+}
+
+pub fn cleanup_candidates(mut d: Disk, f: Filters, include_worktrees: bool) -> Vec<CleanupRow> {
+    let filters = Filters {
+        trees: include_worktrees,
+        age: f.age,
+        size: f.size,
+        categories: f.categories,
+        query: f.query.clone(),
+    }
+    d.measure(filters, 0)
+    let rows: Vec<CleanupRow> = []
+    for it in d.items {
+        if it.gone { continue }
+        if it.kind == .Tree && !include_worktrees { continue }
+        rows.push(CleanupRow {
+            path: d.path(it.node),
+            bytes: d.bytes(it.node),
+            size: size_text(d.bytes(it.node)),
+            category: it.kind.label(),
+            reason: it.kind.remedy(),
+            age_days: it.age_days(d.now),
+            matched: it.matched,
+            removable: it.kind.drains() && !it.inspect_only,
+            inspect_only: it.inspect_only,
+            worktree: it.kind == .Tree,
+        })
+    }
+    rows.sort_by { (a: CleanupRow, b: CleanupRow) -> Ordering => b.bytes.cmp(a.bytes) }
+    rows
+}
+
+/// Bitmask for `Filters.categories` from lower-case kind labels.
+pub fn kind_mask(names: Vec<str>) -> u32 {
+    let mask: u32 = 0
+    for name in names {
+        let lower = std.text.lower(name)
+        for k in KINDS {
+            if std.text.lower(k.label()) == lower { mask = mask | (1u32 << k.ix().to_u32()) }
+        }
+    }
+    mask
+}
+
+@derive(std.Json)
+pub struct VolumeReport {
+    pub path: str
+    pub total_bytes: u64
+    pub free_bytes: u64
+    pub total: str
+    pub free: str
+}
+
+pub fn volume_report(path: str) -> VolumeReport needs { Volume } {
+    let space = space_of(real_root(path))
+    VolumeReport {
+        path: path.clone(),
+        total_bytes: space.total,
+        free_bytes: space.free,
+        total: size_text(space.total),
+        free: size_text(space.free),
+    }
+}
+
+@derive(std.Json)
+pub struct AgentFolders {
+    pub read_roots: Vec<str>
+    pub unrestricted: bool = false
+}
+
+pub fn agent_folders(r: ReadRoots) -> AgentFolders {
+    AgentFolders { read_roots: r.roots.clone(), unrestricted: false }
+}
+
+@derive(std.Json)
+pub struct AgentFoldersFull {
+    pub read_roots: Vec<str>
+    pub write_roots: Vec<str>
+    pub state_dir: str
+    pub delete_enabled: bool
+    pub snapshot_delete_enabled: bool
+}
+
+pub fn agent_folders_full(l: McpLaunch) -> AgentFoldersFull {
+    AgentFoldersFull {
+        read_roots: l.read.roots.clone(),
+        write_roots: l.write.roots.clone(),
+        state_dir: l.state_dir.clone(),
+        delete_enabled: l.allow_delete,
+        snapshot_delete_enabled: l.allow_snapshot_delete,
+    }
+}
+
+/// Locates a scanned folder node for an absolute path under `d.root`.
+pub fn disk_node_at(move d: Disk, abs_path: str) -> (Disk, Option<u32>) {
+    let canon = strip_slash(abs_path)
+    let root = strip_slash(d.root)
+    if canon == root { return (d, .Some(0)) }
+    if !under_root(canon, root) { return (d, .None) }
+    let rel = if canon.len() > root.len() { canon[root.len() + 1..canon.len()].clone() } else { return (d, .None) }
+    let node: u32 = 0
+    for part in rel.split("/") {
+        if part == "" { continue }
+        node = find_child_named(d, node, part) ?? return (d, .None)
+    }
+    (d, .Some(node))
+}
+
+fn find_child_named(d: Disk, parent: u32, name: str) -> Option<u32> {
+    let child = d.nodes[parent.to_u64()].first
+    while child != NONE {
+        if d.name(child) == name { return .Some(child) }
+        child = d.nodes[child.to_u64()].next
+    }
+    .None
+}
+
+/// Runs a full disk scan and returns the finished `Disk` plus elapsed milliseconds.
+pub fn finish_scan_disk(root: str, now: u32) -> (Disk, u64) needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
+    let scan_root = real_root(root)
+    let d = Disk.new(scan_root, now)
+    let scan = Scan.new()
+    scan.linux_environment()
+    defer (move scan).close()
+    let start = std.perf.now_ns()
+    scope {
+        let reader = fork { scan.run(scan_root) }
+        while scan.merge_into(mut d, 1_000_000_000) { let _ = try { std.tasks.sleep(std.time.millis(2))? } catch { std.tasks.Cancelled { .. } => break } }
+        reader.join_ok()
+    }
+    d.finish()
+    ((move d), (std.perf.now_ns() - start) / 1_000_000)
+}
+
+@derive(std.Json)
+pub struct ScanEnvelope {
+    pub scanned_at_unix: u32
+    pub from_cache: bool
+    pub scan_ms: u64
+}
+
+pub fn summary_at_scope(d: Disk, scope: u32, scan_ms: u64, scanned_at: u32, from_cache: bool, display_path: str) -> DiskScanSummary {
+    let (cleanup, trash) = menu_estimate_scope(d, scope)
+    DiskScanSummary {
+        path: if scope == 0 { d.root.clone() } else { d.path(scope) },
+        total_bytes: d.bytes(scope),
+        bloat_bytes: d.bloat(scope),
+        files: d.files,
+        nodes: d.nodes.len(),
+        denied: d.denied,
+        skipped: d.skipped,
+        incomplete: d.nodes[scope.to_u64()].incomplete,
+        scan_ms,
+        cleanup_estimate_bytes: cleanup,
+        trash_estimate_bytes: trash,
+    }
+}
+
+fn menu_estimate_scope(d: Disk, scope: u32) -> (u64, u64) {
+    let (cleanup, trash) = (0u64, 0u64)
+    for it in d.items {
+        if it.gone || it.inspect_only { continue }
+        if scope != 0 && !d.under(it.node, scope) { continue }
+        if it.kind.drains() { cleanup += d.bytes(it.node) }
+        else if it.kind == .Trash { trash += d.bytes(it.node) }
+    }
+    (cleanup, trash)
+}
+
+pub fn path_protected(path: str, protect: Vec<str>) -> bool {
+    for p in protect {
+        if path == p || under_root(path, p) || under_root(p, path) { return true }
+    }
+    false
+}
+
+pub fn secrets_equal(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() { diff = diff | (a.byte(i) ^ b.byte(i)) }
+    diff == 0
+}

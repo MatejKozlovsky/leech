@@ -70,6 +70,21 @@ The Linux scan lists the Nix store, Cargo registry and Git downloads, Flatpak in
 
 For local development with Blood 0.0.25 already installed, run `nix develop`, then `blood pkg fetch` and `blood test`.
 
+## AI agents (MCP)
+
+Leech can run as an MCP server (stdio or **Streamable HTTP** with bearer auth) for agents such as **Grok Bot**: read-only scan/snapshot tools by default, plus optional gated maintenance (`plan_cleanup` / `apply_cleanup`, Time Machine snapshots) when started with `--allow-delete` and write roots.
+
+```sh
+# stdio (Cursor / Claude Desktop)
+leech mcp --headless --automation-read-root "$HOME"
+
+# remote HTTP on Tailscale
+leech mcp --http 100.64.0.5:8765 --token-file ~/.config/leech/mcp.token \
+  --automation-read-root "$HOME" --state-dir ~/.local/state/leech/mcp
+```
+
+See [docs/mcp.md](docs/mcp.md) and [.mcp.json](.mcp.json) for tools, annotations, LaunchAgent plist (`--print-launchd-plist`), and remote registration (`POST /mcp`, `Authorization: Bearer`).
+
 To smoke-test the packaged renderer without a desktop session, run:
 
 ```sh

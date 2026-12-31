@@ -1,0 +1,257 @@
+/// Streamable HTTP transport for `leech mcp` (POST /mcp, bearer auth).
+namespace leech
+
+pub const MCP_HTTP_PATH: str = "/mcp"
+
+pub fn load_bearer_token(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) ?? return .Err("token file unreadable")
+    let text = std.text.from_utf8_lossy(raw).trim()
+    if text.is_empty() { return .Err("token file is empty") }
+    .Ok(text)
+}
+
+fn json_array(parts: Vec<str>) -> str {
+    let body = ""
+    for p in parts {
+        if body != "" { body.push(",") }
+        body.push(p)
+    }
+    "[$body]"
+}
+
+pub fn http_authorized(header: Option<str>, token: str) -> bool {
+    if header is .None { return false }
+    let h = header ?? return false
+    if !h.starts_with("Bearer ") && !h.starts_with("bearer ") { return false }
+    let got = h[7..h.len()].trim()
+    secrets_equal(got, token)
+}
+
+pub fn parse_http_bind(bind: str) -> Result<(u32, u16), str> {
+    if bind.starts_with("[") {
+        let end = bind.find("]") ?? return .Err("invalid IPv6 bind address")
+        let host = bind[1..end].clone()
+        if end + 2 >= bind.len() || bind.byte(end + 1) != 58 { return .Err("expected ]:PORT") }
+        let port_text = bind[end + 2..bind.len()].clone()
+        let port = std.num.parse_u64(port_text) ?? return .Err("invalid port")
+        if port == 0 || port > 65535 { return .Err("invalid port") }
+        return ip_to_v4(host, port.to_u16())
+    }
+    let sep = bind.rfind(":") ?? return .Err("expected HOST:PORT")
+    let host = bind[0..sep].clone()
+    let port_text = bind[sep + 1..bind.len()].clone()
+    let port = std.num.parse_u64(port_text) ?? return .Err("invalid port")
+    if port == 0 || port > 65535 { return .Err("invalid port") }
+    if host == "0.0.0.0" || host == "" { return .Ok((0, port.to_u16())) }
+    ip_to_v4(host, port.to_u16())
+}
+
+fn ip_to_v4(host: str, port: u16) -> Result<(u32, u16), str> {
+    let parts = host.split(".")
+    if parts.len() != 4 { return .Err("only IPv4 bind addresses are supported in this build") }
+    let addr: u32 = 0
+    for p in parts {
+        let o = std.num.parse_u64(p) ?? return .Err("invalid IPv4 octet")
+        if o > 255 { return .Err("invalid IPv4 octet") }
+        addr = (addr << 8) | o.to_u32()
+    }
+    .Ok((addr, port))
+}
+
+/// One HTTP MCP server: shared session, scan cache, plan store, and snapshot index state.
+pub struct McpHttpServer {
+    token: str
+    session: mcp.Session
+    state: McpState
+}
+
+pub fn McpHttpServer.new(move launch: McpLaunch, move token: str) -> McpHttpServer fails { mcp.Error } {
+    let catalog = build_catalog(launch)?
+    let config = mcp.Session.Config.new("leech", MCP_VERSION.clone())
+    let session = mcp.Session.new(move config, move catalog)?
+    let state = McpState.new(launch)
+    return McpHttpServer { token, session, state }
+}
+
+pub fn drive_session(
+    mut session: mcp.Session,
+    mut state: McpState,
+    body: str,
+) -> Result<Vec<str>, str> needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+    let now = seconds_now()
+    state.plans = prune_expired_plans(state.plans, now)
+    let out: Vec<str> = []
+  if session.feed(body) is .Some(ev) {
+        handle_event(mut session, mut state, move ev)
+    }
+    for frame in session.take_outbound() {
+        out.push(std.text.from_utf8_lossy(frame.bytes.view_of()))
+    }
+    if out.is_empty() { return .Err("no MCP response") }
+    return .Ok(out)
+}
+
+pub fn McpHttpServer.handle_post(move server: McpHttpServer, body: str) -> (Result<str, str>, McpHttpServer) needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+    let token = server.token.clone()
+    let mut_session = server.session
+    let mut_state = server.state
+    match drive_session(mut mut_session, mut mut_state, body) {
+        .Ok(responses) => {
+            let json = if responses.len() == 1 { responses[0].clone() } else { json_array(responses) }
+            return (.Ok(json), McpHttpServer { token, session: mut_session, state: mut_state })
+        }
+        .Err(problem) => {
+            return (.Err(problem), McpHttpServer { token, session: mut_session, state: mut_state })
+        }
+    }
+}
+
+pub fn run_mcp_http(move launch: McpLaunch, move token: str) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.FsSys, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { mcp.Error } {
+    let bind = launch.http_bind ?? return 1
+    let (addr, port) = match parse_http_bind(bind) {
+        .Ok(v) => v
+        .Err(problem) => { std.sys.Stdio.eprintln("leech mcp: $problem"); return 1 }
+    }
+    let listener = std.os.tcp_listen(addr, port, 8) catch {
+        std.os.Errno { code, .. } => { std.sys.Stdio.eprintln("leech mcp: listen failed: $code"); return 1 }
+    }
+    defer std.os.close_quiet(move listener)
+    std.sys.Stdio.eprintln("leech mcp: HTTP listening on $bind (POST $MCP_HTTP_PATH)")
+    let loop_server = McpHttpServer.new(move launch, move token) catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("leech mcp: $message"); return 1 }
+    }
+    while true {
+        let client = std.os.accept(listener) catch {
+            std.os.Errno { .. } => continue
+        }
+        defer std.os.close_quiet(move client)
+        loop_server = handle_http_connection(client, move loop_server)
+    }
+    return 0
+}
+
+fn handle_http_connection(client: std.os.Fd, move server: McpHttpServer) -> McpHttpServer needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+    let raw = match read_http_request(client) {
+        .Ok(v) => v
+        .Err(_) => return server
+    }
+    let (method, path, auth, body) = match parse_http_request(raw) {
+        .Ok(v) => v
+        .Err(_) => return server
+    }
+    if method != "POST" || path != MCP_HTTP_PATH {
+        let _ = send_http_error(client, 404, "not found")
+        return server
+    }
+    if !http_authorized(auth, server.token) {
+        let _ = send_http_error(client, 401, "unauthorized")
+        return server
+    }
+    let (result, updated) = McpHttpServer.handle_post(move server, body)
+    match result {
+        .Ok(json) => {
+            match send_http_json(client, json) {
+                .Ok(()) => ()
+                .Err(_) => ()
+            }
+            return updated
+        }
+        .Err(problem) => {
+            let _ = send_http_error(client, 400, problem)
+            return updated
+        }
+    }
+}
+
+fn read_http_request(fd: std.os.Fd) -> Result<str, str> needs { std.os.Libc } {
+    let buf = std.bytes.Bytes.new()
+    let chunk = Vec.filled<u8>(8192, 0)
+    loop {
+        let n = std.os.read(fd, mut chunk) catch {
+            std.os.Errno { .. } => break
+        }
+        if n == 0 { break }
+        buf.push_bytes(chunk.view_range(0, n))
+        let raw = std.text.from_utf8_lossy(buf.view_of())
+        if raw.contains("\r\n\r\n") { break }
+        if buf.len() > 1_000_000 { return .Err("request too large") }
+    }
+    .Ok(std.text.from_utf8_lossy(buf.view_of()))
+}
+
+fn parse_http_request(raw: str) -> Result<(str, str, Option<str>, str), str> {
+    let header_end = raw.find("\r\n\r\n") ?? return .Err("bad request")
+    let head = raw[0..header_end].clone()
+    let body = raw[header_end + 4..raw.len()].clone()
+    let lines = head.split("\r\n")
+    if lines.is_empty() { return .Err("bad request") }
+    let req = lines[0].split(" ")
+    if req.len() < 2 { return .Err("bad request") }
+    let method = req[0].clone()
+    let path = req[1].clone()
+    let auth: Option<str> = .None
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.starts_with("Authorization:") {
+            auth = .Some(line[14..line.len()].trim())
+        } else if std.text.eq_ignore_ascii_case(line[0..line.find(":") ?? 0], "authorization") {
+            let c = line.find(":") ?? continue
+            auth = .Some(line[c + 1..line.len()].trim())
+        }
+    }
+    let clen: u64 = 0
+    for i in 1..lines.len() {
+        if std.text.eq_ignore_ascii_case(lines[i][0..lines[i].find(":") ?? 0], "content-length") {
+            let c = lines[i].find(":") ?? continue
+            clen = std.num.parse_u64(lines[i][c + 1..lines[i].len()].trim()) ?? 0
+        }
+    }
+    let body_trim = if body.len() > clen && clen > 0 { body[0..clen].clone() } else { body }
+    .Ok((method, path, auth, body_trim))
+}
+
+fn send_http_json(fd: std.os.Fd, json: str) -> Result<(), str> needs { std.os.Libc } {
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json.len()}\r\nConnection: close\r\n\r\n$json"
+    write_all(fd, std.bytes.of_str(resp))
+}
+
+fn send_http_error(fd: std.os.Fd, code: u64, message: str) -> Result<(), str> needs { std.os.Libc } {
+    let json = "{\"error\":\"$message\"}"
+    let resp = "HTTP/1.1 $code\r\nContent-Type: application/json\r\nContent-Length: ${json.len()}\r\nConnection: close\r\n\r\n$json"
+    write_all(fd, std.bytes.of_str(resp))
+}
+
+fn write_all(fd: std.os.Fd, data: [u8]) -> Result<(), str> needs { std.os.Libc } {
+    let off: u64 = 0
+    while off < data.len() {
+        let n = std.os.send(fd, data[off..data.len()]) catch {
+            std.os.Errno { code, .. } => return .Err("write failed: $code")
+        }
+        if n == 0 { return .Err("short write") }
+        off += n
+    }
+    .Ok(())
+}
+
+pub fn launchd_plist(launch: McpLaunch, leech_bin: str) -> str {
+    let args = "<string>mcp</string>\n<string>--headless</string>"
+    for r in launch.read.roots { args = "$args\n<string>--automation-read-root</string>\n<string>$r</string>" }
+    for w in launch.write.roots { args = "$args\n<string>--automation-write-root</string>\n<string>$w</string>" }
+    args = "$args\n<string>--state-dir</string>\n<string>${launch.state_dir}</string>"
+    if launch.allow_delete { args = "$args\n<string>--allow-delete</string>" }
+    if launch.http_bind is .Some(h) {
+        args = "$args\n<string>--http</string>\n<string>$h</string>"
+        if launch.token_file is .Some(t) {
+            args = "$args\n<string>--token-file</string>\n<string>$t</string>"
+        }
+    }
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.github.cyriltovena.leech.mcp</string>
+  <key>ProgramArguments</key><array><string>$leech_bin</string>$args</array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>"#
+    xml
+}

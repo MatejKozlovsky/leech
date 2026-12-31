@@ -1,0 +1,368 @@
+/// In-process MCP scan cache for one `leech mcp` server lifetime.
+namespace leech
+
+pub struct CachedScan {
+    pub scan_root: str
+    pub scanned_at: u32
+    pub last_used: u32
+    pub scan_ms: u64
+    pub disk: Disk
+    pub weight_bytes: u64
+}
+
+pub struct ScanCache {
+    pub entries: Vec<CachedScan> = []
+    /// Incremented each time `finish_scan_disk` runs (tests / observability).
+    pub scans_started: u64 = 0
+}
+
+pub struct AcquiredScan {
+    /// Cache key when the tree is stored in `ScanCache`; empty when held only in `held_disk`.
+    pub cache_key: str
+    /// Live disk tree when the scan could not be kept in the byte budget (still usable).
+    pub held_disk: Option<Disk> = .None
+    pub scope: u32
+    pub scanned_at_unix: u32
+    pub scan_ms: u64
+    pub from_cache: bool
+    pub resolved_path: str
+}
+
+pub fn disk_memory_weight(d: Disk) -> u64 {
+    d.nodes.len() * 48 + d.items.len() * 64 + d.names.len() + 1024
+}
+
+pub fn acquire_scan(
+    move cache: ScanCache,
+    launch: McpLaunch,
+    read: ReadRoots,
+    state_dir: str,
+    path: str,
+    refresh: bool,
+    now: u32,
+) -> (Result<AcquiredScan, str>, ScanCache) needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+    let resolved = match read.resolve(path) {
+        .Ok(v) => v
+        .Err(problem) => return (.Err(problem), cache),
+    }
+    if !refresh {
+        if find_cached_index(cache, resolved.clone()) is .Some(idx) {
+            let scanned_at = cache.entries[idx].scanned_at
+            if now <= scanned_at + launch.cache_ttl_secs {
+                let key = cache.entries[idx].scan_root.clone()
+                let scan_ms = cache.entries[idx].scan_ms
+                let (taken, cache2) = cache_take(move cache, key.clone())
+                cache = cache2
+                if taken is .Ok(entry) {
+                    let (disk, scope_opt) = disk_node_at(entry.disk, resolved.clone())
+                    let scope = match scope_opt {
+                        .Some(v) => v
+                        .None => {
+                            let restored_entry = CachedScan {
+                                scan_root: entry.scan_root,
+                                scanned_at: entry.scanned_at,
+                                last_used: entry.last_used,
+                                scan_ms: entry.scan_ms,
+                                disk,
+                                weight_bytes: entry.weight_bytes,
+                            }
+                            cache = cache_put(move cache, move restored_entry, launch, now)
+                            return (.Err("path is outside cached scan root"), cache)
+                        }
+                    }
+                    let stored = CachedScan {
+                        scan_root: entry.scan_root,
+                        scanned_at: entry.scanned_at,
+                        last_used: now,
+                        scan_ms: entry.scan_ms,
+                        disk,
+                        weight_bytes: entry.weight_bytes,
+                    }
+                    cache = cache_put(move cache, move stored, launch, now)
+                    return (
+                        .Ok(AcquiredScan {
+                            cache_key: key,
+                            held_disk: .None,
+                            scope,
+                            scanned_at_unix: scanned_at,
+                            scan_ms,
+                            from_cache: true,
+                            resolved_path: resolved,
+                        }),
+                        cache,
+                    )
+                }
+            }
+        }
+    }
+    cache.scans_started += 1
+    let (disk, scan_ms) = finish_scan_disk(resolved.clone(), now)
+    let (snap, disk) = snapshot_from_disk(disk, scan_ms)
+    let _ = save_snapshot(state_dir, snap, read) catch { std.sys.IoError { .. } => .Err("snapshot write failed") }
+    let scan_root = disk.root.clone()
+    let (disk, scope_opt) = disk_node_at(disk, resolved.clone())
+    let scope = scope_opt ?? return (.Err("path is outside scanned root"), cache)
+    let weight = disk_memory_weight(disk)
+    let entry = CachedScan {
+        scan_root: scan_root.clone(),
+        scanned_at: now,
+        last_used: now,
+        scan_ms,
+        disk,
+        weight_bytes: weight,
+    }
+    let (cache_after, leftover) = try_cache_insert(move cache, move entry, launch, now)
+    cache = cache_after
+    if leftover is .Some(left) {
+        return (
+            .Ok(AcquiredScan {
+                cache_key: "",
+                held_disk: .Some(left.disk),
+                scope,
+                scanned_at_unix: now,
+                scan_ms,
+                from_cache: false,
+                resolved_path: resolved,
+            }),
+            cache,
+        )
+    }
+    return (
+        .Ok(AcquiredScan {
+            cache_key: scan_root,
+            held_disk: .None,
+            scope,
+            scanned_at_unix: now,
+            scan_ms,
+            from_cache: false,
+            resolved_path: resolved,
+        }),
+        cache,
+    )
+}
+
+/// Metadata for a path from the newest matching cached scan, without disturbing other cache users.
+pub fn scan_cache_meta_for_path(
+    move cache: ScanCache,
+    path: str,
+    launch: McpLaunch,
+    now: u32,
+) -> (Option<(u64, u32)>, ScanCache) needs { std.os.Libc } {
+    let idx = find_cached_index(cache, path) ?? return (.None, cache)
+    let key = cache.entries[idx].scan_root.clone()
+    let (taken, cache2) = cache_take(move cache, key)
+    let entry = match taken {
+        .Ok(v) => v
+        .Err(_) => return (.None, cache2),
+    }
+    let (d, nopt) = disk_node_at(entry.disk, path)
+    if nopt is .None {
+        let restored = CachedScan {
+            scan_root: entry.scan_root,
+            scanned_at: entry.scanned_at,
+            last_used: entry.last_used,
+            scan_ms: entry.scan_ms,
+            disk: d,
+            weight_bytes: entry.weight_bytes,
+        }
+        let out = cache_put(move cache2, move restored, launch, now)
+        return (.None, out)
+    }
+    let n = nopt ?? 0
+    let bytes = d.bytes(n)
+    let mtime = d.nodes[n.to_u64()].newest
+    let restored = CachedScan {
+        scan_root: entry.scan_root,
+        scanned_at: entry.scanned_at,
+        last_used: now,
+        scan_ms: entry.scan_ms,
+        disk: d,
+        weight_bytes: entry.weight_bytes,
+    }
+    let out = cache_put(move cache2, move restored, launch, now)
+    (.Some((bytes, mtime)), out)
+}
+
+pub fn checkout_scan(move cache: ScanCache, move acq: AcquiredScan) -> (Result<CachedScan, str>, ScanCache) {
+    if acq.cache_key != "" {
+        return cache_take(move cache, acq.cache_key)
+    }
+    if acq.held_disk is .Some(disk) {
+        let weight = disk_memory_weight(disk)
+        let entry = CachedScan {
+            scan_root: acq.resolved_path,
+            scanned_at: acq.scanned_at_unix,
+            last_used: 0,
+            scan_ms: acq.scan_ms,
+            disk,
+            weight_bytes: weight,
+        }
+        return (.Ok(entry), cache)
+    }
+    (.Err("scan unavailable"), cache)
+}
+
+pub fn checkin_scan(
+    move cache: ScanCache,
+    cache_key: str,
+    resolved_path: str,
+    move entry: CachedScan,
+    launch: McpLaunch,
+    now: u32,
+) -> ScanCache {
+    if cache_key != "" {
+        return cache_put(move cache, move entry, launch, now)
+    }
+    let key = entry.disk.root.clone()
+    let weight = if entry.weight_bytes > 0 { entry.weight_bytes } else { disk_memory_weight(entry.disk) }
+    let stored = CachedScan {
+        scan_root: if key == "" { resolved_path.clone() } else { key },
+        scanned_at: entry.scanned_at,
+        last_used: now,
+        scan_ms: entry.scan_ms,
+        disk: entry.disk,
+        weight_bytes: weight,
+    }
+    let (cache2, leftover) = try_cache_insert(move cache, move stored, launch, now)
+    if leftover is .Some(_) { return cache2 }
+    cache2
+}
+
+fn try_cache_insert(move cache: ScanCache, move entry: CachedScan, launch: McpLaunch, _now: u32) -> (ScanCache, Option<CachedScan>) {
+    let protect = entry.scan_root.clone()
+    if entry.weight_bytes > launch.cache_max_bytes {
+        return (cache, .Some(entry))
+    }
+    let scans_started = cache.scans_started
+    let kept: Vec<CachedScan> = []
+    for e in move cache.entries {
+        if e.scan_root != protect { kept.push(e) }
+    }
+    kept.push(entry)
+    let mut_out = ScanCache { entries: kept, scans_started }
+    let pruned = prune_cache_protect(move mut_out, launch, protect)
+    (pruned, .None)
+}
+
+pub fn cache_take(move cache: ScanCache, key: str) -> (Result<CachedScan, str>, ScanCache) {
+    let scans_started = cache.scans_started
+    let kept: Vec<CachedScan> = []
+    let taken: Option<CachedScan> = .None
+    for e in move cache.entries {
+        if e.scan_root == key { taken = .Some(e) } else { kept.push(e) }
+    }
+    let rest = ScanCache { entries: kept, scans_started }
+    let entry = taken ?? return (.Err("scan cache entry missing"), rest)
+    return (.Ok(entry), rest)
+}
+
+pub fn cache_put(move cache: ScanCache, move entry: CachedScan, launch: McpLaunch, now: u32) -> ScanCache {
+    let scans_started = cache.scans_started
+    let key = entry.scan_root.clone()
+    let stored = CachedScan {
+        scan_root: entry.scan_root,
+        scanned_at: entry.scanned_at,
+        last_used: now,
+        scan_ms: entry.scan_ms,
+        disk: entry.disk,
+        weight_bytes: entry.weight_bytes,
+    }
+    let kept: Vec<CachedScan> = []
+    for e in move cache.entries {
+        if e.scan_root != key { kept.push(e) }
+    }
+    kept.push(move stored)
+    let mut_out = ScanCache { entries: kept, scans_started }
+    return prune_cache_protect(move mut_out, launch, key)
+}
+
+fn prune_cache_protect(move cache: ScanCache, launch: McpLaunch, protect: str) -> ScanCache {
+    let c = cache
+    let after_count = prune_count_protect(c, launch, protect)
+    prune_bytes_protect(after_count, launch, protect)
+}
+
+fn prune_count_protect(move cache: ScanCache, launch: McpLaunch, protect: str) -> ScanCache {
+    if cache.entries.len() <= launch.cache_max_entries { return cache }
+    return prune_count_protect(evict_lru_except(cache, protect), launch, protect)
+}
+
+fn prune_bytes_protect(move cache: ScanCache, launch: McpLaunch, protect: str) -> ScanCache {
+    let total: u64 = 0
+    for e in cache.entries { total += e.weight_bytes }
+    if total <= launch.cache_max_bytes || cache.entries.is_empty() { return cache }
+    return prune_bytes_protect(evict_lru_except(cache, protect), launch, protect)
+}
+
+fn prune_cache(move cache: ScanCache, launch: McpLaunch) -> ScanCache {
+    prune_cache_protect(move cache, launch, "")
+}
+
+fn prune_count(move cache: ScanCache, launch: McpLaunch) -> ScanCache {
+    if cache.entries.len() <= launch.cache_max_entries { return cache }
+    return prune_count(evict_lru(cache), launch)
+}
+
+fn prune_bytes(move cache: ScanCache, launch: McpLaunch) -> ScanCache {
+    let total: u64 = 0
+    for e in cache.entries { total += e.weight_bytes }
+    if total <= launch.cache_max_bytes || cache.entries.is_empty() { return cache }
+    return prune_bytes(evict_lru(cache), launch)
+}
+
+fn evict_lru_except(move cache: ScanCache, except: str) -> ScanCache {
+    if cache.entries.is_empty() { return cache }
+    let pick: Option<u64> = .None
+    let oldest: u32 = 0
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].scan_root == except { continue }
+        let used = cache.entries[i].last_used
+        if pick is .None || used < oldest {
+            oldest = used
+            pick = .Some(i)
+        }
+    }
+    pick ?? return cache
+    evict_at(cache, pick ?? 0)
+}
+
+fn evict_lru(move cache: ScanCache) -> ScanCache {
+    if cache.entries.is_empty() { return cache }
+    let pick: u64 = 0
+    let oldest = cache.entries[0].last_used
+    for i in 1..cache.entries.len() {
+        if cache.entries[i].last_used < oldest {
+            oldest = cache.entries[i].last_used
+            pick = i
+        }
+    }
+    evict_at(cache, pick)
+}
+
+fn evict_at(move cache: ScanCache, skip: u64) -> ScanCache {
+    let scans_started = cache.scans_started
+    let entries = move cache.entries
+    let kept: Vec<CachedScan> = []
+    let i: u64 = 0
+    for e in move entries {
+        if i != skip { kept.push(e) }
+        i += 1
+    }
+    ScanCache { entries: kept, scans_started }
+}
+
+fn find_cached_index(cache: ScanCache, path: str) -> Option<u64> {
+    let pick: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0..cache.entries.len() {
+        let root = strip_slash(cache.entries[i].scan_root)
+        let want = strip_slash(path)
+        if want == root || under_root(want, root) {
+            if root.len() >= best_len {
+                best_len = root.len()
+                pick = .Some(i)
+            }
+        }
+    }
+    pick
+}

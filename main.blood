@@ -4,6 +4,7 @@ namespace leech
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, ui.WindowHost, transfusion.Native, Skin, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args = std.os.args()
+        if !args.is_empty() && args[0] == "mcp" { return run_mcp(args.view_of()[1..args.len()]) }
         let win = std.os.target_os() == 2
         let home = if win { std.text.replace(std.sys.Env.var("USERPROFILE") ?? "", "\\", "/") } else { std.sys.Env.var("HOME") ?? (if std.os.linux() { "" } else { "/" }) }
         if std.os.target_os() == 1 && args.len() == 1 {
@@ -50,7 +51,7 @@ pub fn main() -> u8 {
 }
 
 /// Unix seconds, to compare with the times of files.
-priv fn seconds_now() -> u32 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u32() }
+pub fn seconds_now() -> u32 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u32() }
 
 /// Where the files of `root` really are. `/` shows the user's files through links into the data
 /// volume, so everything outside macOS itself is found there, once and under its usual path.
@@ -99,6 +100,82 @@ fn space_of(root: str) -> Space needs { Volume } {
     if std.os.target_os() != 1 { return Space {} }
     let block = std.bytes.load_u32_le(bytes, 0).to_u64()
     Space { total: block * std.bytes.load_u64_le(bytes, 8), free: block * std.bytes.load_u64_le(bytes, 24) }
+}
+
+/// Mount point path and a short volume label for MCP `disk_status`.
+pub fn volume_mount_info(path: str) -> (str, str) needs { Volume, std.sys.Fs } {
+    let target = real_root(path)
+    let mount = target.clone()
+    let label = path_last_name(target)
+    if std.os.target_os() == 2 { return (mount, label) }
+    let raw = std.bytes.Bytes.zeroed(4096)
+    let ok = provide { std.mem.Arena } {
+        try {
+            let cpath = std.ffi.CStr.from_str(target)?
+            let out: [u8] = raw.slice_mut(0, 4096)
+            Volume.statfs(cpath, mut out) == 0
+        } catch {
+            std.Malformed { .. } => false
+        }
+    }
+    if !ok {
+        if std.os.linux() { return linux_volume_mount_info(target) }
+        return (mount, label)
+    }
+    let bytes: [u8] = raw.view_of()
+    if std.os.target_os() == 1 {
+        // Darwin `struct statfs` (macOS arm64): f_mntonname @ 84, f_mntfromname @ 1108.
+        let mnton = cstr_field(bytes, 84, 1024)
+        let mntfrom = cstr_field(bytes, 1108, 1024)
+        mount = if mnton != "" { mnton } else { target }
+        label = if path_last_name(mount) != "" { path_last_name(mount) } else { path_last_name(mntfrom) }
+        return (mount, label)
+    }
+    if std.os.linux() { return linux_volume_mount_info(target) }
+    (mount, label)
+}
+
+fn cstr_field(buf: [u8], off: u64, max_len: u64) -> str {
+    let end = std.num.min(off + max_len, buf.len())
+    let stop = off
+    while stop < end && buf[stop] != 0 { stop += 1 }
+    if stop <= off { return "" }
+    let bytes = std.bytes.Bytes.new()
+    let i = off
+    while i < stop {
+        bytes.push_byte(buf[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+fn path_last_name(path: str) -> str {
+    let mut_len = path.len()
+    while mut_len > 1 && path[mut_len - 1..mut_len] == "/" { mut_len -= 1 }
+    let trimmed = path[0..mut_len]
+    let slash = trimmed.rfind("/") ?? return trimmed.clone()
+    if slash + 1 >= trimmed.len() { return trimmed.clone() }
+    trimmed[slash + 1..trimmed.len()].clone()
+}
+
+fn linux_volume_mount_info(path: str) -> (str, str) needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/self/mountinfo") ?? []
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let best = ""
+    for line in text.split("\n") {
+        let fields = line.split(" ")
+        if fields.len() < 10 { continue }
+        let mount_point = decode_mount_token(fields[4])
+        if path == mount_point || path.starts_with("$mount_point/") {
+            if mount_point.len() >= best.len() { best = mount_point.clone() }
+        }
+    }
+    if best == "" { return (path.clone(), path_last_name(path)) }
+    (best.clone(), path_last_name(best))
+}
+
+fn decode_mount_token(encoded: str) -> str {
+    encoded.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
 }
 
 /// Compare the final path without following a replacement symlink. A pathname
