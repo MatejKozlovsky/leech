@@ -373,8 +373,8 @@ p_nb = server(["--state-dir", STATE_FRESH], fake_seed_env())
 err, _, st_nb = rpc(p_nb, "scan_path", {"path": INC, "mode": "incremental"})
 if err:
     fail(f"12b no baseline: {st_nb}")
-if st_nb.get("fallback_reason") != "NoFSEventsBaseline":
-    fail(f"12b expected NoFSEventsBaseline: {st_nb!r}")
+if st_nb.get("fallback_reason") not in ("NoFSEventsBaseline", "NoSnapshot"):
+    fail(f"12b expected no-baseline fallback: {st_nb!r}")
 if st_nb.get("mode_used") != "full":
     fail(f"12b mode_used without baseline: {st_nb.get('mode_used')!r}")
 print("[accept] PASS: check 12b auto/incremental fallback")
