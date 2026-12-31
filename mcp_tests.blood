@@ -28,7 +28,8 @@ test "automation roots reject dotdot in the path" {
 }
 
 test "MCP demo transcript lines for initialize and tools/list" {
-    let catalog = build_mcp_catalog()?
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let catalog = build_mcp_catalog(launch)?
     let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
     let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"demo","version":"1"}}}"#
     let _ = session.feed(init)
@@ -43,7 +44,8 @@ test "MCP demo transcript lines for initialize and tools/list" {
 }
 
 test "MCP session accepts initialize and tools/list" {
-    let catalog = build_mcp_catalog()?
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let catalog = build_mcp_catalog(launch)?
     let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
     let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#
     let _ = session.feed(init)
@@ -67,9 +69,34 @@ test "scan_disk reports a small fixture tree" {
     }
 }
 
-priv fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
-    let schema = mcp.Schema.empty_object()
-    mcp.Catalog.new(tools: [
-        mcp.Tool.new("agent_folders", "Roots.", move schema),
-    ])?
+test "launchd plist contains program arguments" {
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let plist = launchd_plist(launch, "/usr/local/bin/leech")
+    assert plist.len() > 50
+    assert plist.contains("plist")
+    assert plist.contains("mcp")
+}
+
+test "MCP tools/list marks read-only hints" {
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let catalog = build_mcp_catalog(launch)?
+    let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+    let _ = session.take_outbound()
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    let lines = std.bytes.Bytes.new()
+    for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())) }
+    let text = lines.into_str_lossy()
+    assert text.contains("readOnlyHint") || text.contains("read_only_hint")
+    assert text.contains("agent_folders")
+    assert !text.contains("apply_cleanup")
+}
+
+test "HTTP bearer auth rejects missing and wrong tokens" {
+    assert !http_authorized(.None, "secret")
+    assert !http_authorized(.Some("Bearer wrong"), "secret")
+    assert http_authorized(.Some("Bearer secret"), "secret")
+    assert secrets_equal("secret", "secret")
+    assert !secrets_equal("secret", "secree")
 }

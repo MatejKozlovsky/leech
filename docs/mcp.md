@@ -1,34 +1,111 @@
 # Leech MCP adapter
 
-Leech can expose its disk scanner to AI agents over the [Model Context Protocol](https://modelcontextprotocol.io/) (JSON-RPC 2.0 on stdio, newline-delimited messages). The adapter is read-only: it never deletes, trashes, or moves files. Any cleanup still requires explicit human action in the Leech app or shell.
+Leech exposes disk maintenance and scanning to AI agents over the [Model Context Protocol](https://modelcontextprotocol.io/) (JSON-RPC 2.0). Transport options:
+
+- **stdio** (default): newline-delimited JSON-RPC on stdin/stdout
+- **Streamable HTTP**: `POST /mcp` with JSON response bodies (for remote assistants such as Grok Bot)
 
 ## Running the server
 
+### Read-only (scan + estimates)
+
 ```sh
-leech mcp --headless --automation-read-root /path/to/home
+leech mcp --headless --automation-read-root "$HOME"
 ```
 
-Repeat `--automation-read-root DIR` for multiple grants. With **no** read roots, every scan-related tool refuses paths (same idea as [EffectCraft automation roots](https://github.com/storytold/effectcraft/blob/main/docs/mcp.md)).
+### Maintenance agent (gated deletes)
 
-Symlinks are resolved when checking paths; `..` components are rejected. Only paths that exist and lie under a granted root are scanned.
+Destructive tools require **both** granted write roots and explicit flags:
 
-Copy [.mcp.json](../.mcp.json) into your project and adjust the read root.
+```sh
+leech mcp --headless \
+  --automation-read-root "$HOME" \
+  --automation-write-root "$HOME/.cache" \
+  --allow-delete \
+  --state-dir "$HOME/.local/state/leech/mcp"
+```
+
+- `--allow-permanent-delete` — allow `apply_cleanup` with `method: "delete"` (otherwise trash-only)
+- `--allow-snapshot-delete` — `list_local_snapshots` / `delete_local_snapshot` (tmutil, one snapshot per call; never `os.update`, never `thinlocalsnapshots`)
+- `--protect PATH` — extra protected prefixes (in addition to defaults such as `~/`, `/System`, `/usr`, `/Applications`, active git checkouts)
+
+Repeat `--automation-read-root` / `--automation-write-root` for multiple grants. Paths are resolved and `..` is rejected.
+
+### Streamable HTTP (remote MCP)
+
+```sh
+echo "your-secret-token" > ~/.config/leech/mcp.token
+chmod 600 ~/.config/leech/mcp.token
+leech mcp --http 100.64.0.5:8765 --token-file ~/.config/leech/mcp.token \
+  --automation-read-root "$HOME" \
+  --state-dir "$HOME/.local/state/leech/mcp"
+```
+
+- HTTP mode **refuses to start** without `--token-file`
+- Clients send `Authorization: Bearer <token>` on every `POST /mcp` request
+- Leech compares tokens in **constant time** and never logs the secret
+- Bind to your Tailscale interface (or `127.0.0.1`) as needed; same confinement flags as stdio
+
+**Register in Grok Bot (or any remote MCP client):**
+
+- URL: `https://<host>:<port>/mcp`
+- Header: `Authorization: Bearer <contents of token file>`
+
+### macOS LaunchAgent
+
+Generate a plist snippet (adjust paths and flags):
+
+```sh
+leech mcp --print-launchd-plist --http 127.0.0.1:8765 --token-file ~/.config/leech/mcp.token \
+  --automation-read-root "$HOME" --state-dir "$HOME/Library/Application Support/com.github.cyriltovena.leech/mcp"
+```
+
+Save to `~/Library/LaunchAgents/com.github.cyriltovena.leech.mcp.plist`, then `launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.github.cyriltovena.leech.mcp.plist`.
 
 ## Tools
 
+### Always available (read-only)
+
 | Tool | Purpose |
 | --- | --- |
-| `agent_folders` | Returns `{ "read_roots": [...], "unrestricted": false }`. |
-| `scan_path` | Full scan of `path`: byte totals, bloat estimate, file/node counts, denied/skipped folders, `scan_ms`, incomplete flag, cleanup/trash estimates (same heuristics as the app menu, not post-filter map totals). |
-| `largest_entries` | After scanning `path`, largest child **folders** and/or **files** (`kind`: `folders`, `files`, or `both`; default `both`), with `limit` (default 20) and `min_bytes` (default 1 000 000). |
-| `cleanup_candidates` | Items Leech classifies as rebuildable caches, build outputs, package caches, worktrees, etc. Supports the same **tier** indices as the UI: `min_size_tier` (0–4 → `MIN_BYTES`), `min_age_tier` (0–4 → `AGES` days), optional `categories` (kind labels such as `node_modules`, `Rust builds`), `query`, and `include_worktrees`. Each row includes `category`, `reason`, `removable` (false for inspect-only managed trees and worktrees), and `matched` (filter pass). |
-| `volume_space` | Total and available bytes on the volume containing `path` (uses the same `statfs` / Win32 logic as the graphical app). |
+| `agent_folders` | Granted read/write roots and maintenance flags |
+| `scan_path` | Scan `path`; optional `refresh` bypasses in-process cache |
+| `largest_entries` | Largest folders/files under `path` |
+| `cleanup_candidates` | Rebuildable caches and similar paths |
+| `volume_space` | Free/total bytes on the volume for `path` |
+| `list_snapshots` | Persisted JSON scan snapshots under `--state-dir` |
+| `changes_since` | Diff current scan vs a stored snapshot (`since`: `last`, unix time, or `24h`) |
+| `disk_status` | Volume capacity, swap note, local Time Machine snapshot count |
+| `reclaim_estimate` | Ranked reclaim opportunities |
 
-Structured tool results are JSON objects in `structuredContent`. Failures set MCP `isError` with a short message (for example path outside roots).
+Every read-only tool carries MCP annotations: `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, plus a human `title`.
+
+Scan-related tools return `scanned_at_unix` and `from_cache`. Persisted snapshots live under the state dir (default: `~/Library/Application Support/com.github.cyriltovena.leech/mcp-snapshots` on macOS, XDG state on Linux, `%LOCALAPPDATA%` on Windows), pruned to ~30 JSON files per scan root.
+
+### Gated destructive (flags required)
+
+| Tool | Flags | Purpose |
+| --- | --- | --- |
+| `plan_cleanup` | `--allow-delete`, write roots | Validate paths; mint `plan_id` + confirm phrase (10 min TTL) |
+| `apply_cleanup` | same | Trash or delete after exact confirm phrase; `mtime`/size re-check |
+| `list_local_snapshots` | `--allow-snapshot-delete` | List tmutil local snapshots |
+| `delete_local_snapshot` | same | Delete one `com.apple.TimeMachine.*` snapshot via plan |
+
+Destructive tools set `destructiveHint: true`. `apply_cleanup` and `delete_local_snapshot` expect approval cards in clients such as Grok Bot.
+
+Structured results use `structuredContent` plus a short **human summary** string (sizes in GB, one line per item) suitable for cards or assistant relay.
+
+### Audit log
+
+Successful or attempted deletes append JSON lines to `$state_dir/audit.jsonl`:
+
+```json
+{"ts":1735660800,"path":"/path/removed","bytes":12345,"ok":true}
+```
 
 ## Client configuration
 
-**Cursor** (`.cursor/mcp.json` or project `.mcp.json`):
+**Cursor** / project [`.mcp.json`](../.mcp.json) (stdio):
 
 ```json
 {
@@ -41,29 +118,26 @@ Structured tool results are JSON objects in `structuredContent`. Failures set MC
 }
 ```
 
-**Claude Desktop** (`claude_desktop_config.json`):
+**Remote HTTP** (conceptual — your client’s remote-server form may differ):
 
 ```json
 {
-  "mcpServers": {
-    "leech": {
-      "command": "leech",
-      "args": ["mcp", "--automation-read-root", "/home/you"]
-    }
+  "url": "https://100.64.0.5:8765/mcp",
+  "headers": {
+    "Authorization": "Bearer YOUR_TOKEN"
   }
 }
 ```
 
-Build Leech with Blood 0.0.25 (`blood build`) or install your package; the `leech` binary must be on `PATH`.
+## Implementation map
 
-## Safety and follow-ups
+| Module | Role |
+| --- | --- |
+| `automation.blood` | Roots, launch flags, scan helpers |
+| `mcp_adapter.blood` | Tool catalog, annotations, stdio loop |
+| `mcp_http.blood` | Bearer auth, HTTP `/mcp`, LaunchAgent plist |
+| `mcp_session.blood` | In-process scan cache |
+| `mcp_snapshots.blood` | Persisted snapshots and diffs |
+| `mcp_maintenance.blood` | Disk status, reclaim, plans, tmutil, audit |
 
-- No `cleanup`, `trash`, or write tools are exposed. A future tool could queue the same Trash flow as the GUI, but only after deliberate human confirmation.
-- macOS-only behaviors (menu bar summary, Metal UI, `getattrlistbulk` nuances) are unchanged; the MCP path uses the same scanner as `leech ROOT --time` on each platform.
-- Windows scans report logical sizes; Linux may double-count reflinks; managed package stores (Nix, Flatpak, distro caches) appear as inspect-only where the desktop app does.
-
-## Implementation
-
-- `automation.blood` — read roots, path checks, scan helpers, JSON report types.
-- `mcp_adapter.blood` — `mcp` / `mcp.stdio` session loop and tool dispatch.
-- Depends on Blood `pkg/mcp` and `pkg/mcp/stdio` (pinned via `package.lock`).
+Build with Blood (`blood build` / `blood test`). The `leech` binary must be on `PATH` for MCP configs.

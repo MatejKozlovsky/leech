@@ -1,0 +1,306 @@
+/// Persisted MCP scan snapshots and diffs (writes only under --state-dir).
+namespace leech
+
+pub const SNAPSHOT_VERSION: u64 = 1
+pub const MAX_SNAPSHOTS_PER_ROOT: u64 = 30
+pub const SNAPSHOT_FOLDER_DEPTH: u64 = 3
+pub const SNAPSHOT_TOP_FOLDERS: u64 = 64
+
+pub fn default_mcp_state_dir() -> str needs { std.sys.Env } {
+    if std.os.target_os() == 1 {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home.is_empty() { return "/tmp/leech-mcp-snapshots" }
+        return "$home/Library/Application Support/com.github.cyriltovena.leech/mcp-snapshots"
+    }
+    if std.os.target_os() == 2 {
+        let base = std.sys.Env.var("LOCALAPPDATA") ?? std.text.replace(std.sys.Env.var("USERPROFILE") ?? "", "/", "\\")
+        if base.is_empty() { return "C:/leech-mcp-snapshots" }
+        return std.text.replace("$base/leech/mcp-snapshots", "\\", "/")
+    }
+    let state = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if state != "" { return "$state/leech/mcp-snapshots" }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    "$home/.local/state/leech/mcp-snapshots"
+}
+
+pub fn snapshot_bucket(root: str) -> str {
+    let slug = std.text.replace(root, "/", "_")
+    if slug.is_empty() { return "_root" }
+    slug
+}
+
+@derive(std.Json)
+pub struct SnapshotFolder { pub path: str, pub bytes: u64 }
+
+@derive(std.Json)
+pub struct SnapshotCategory { pub category: str, pub bytes: u64, pub count: u64 }
+
+@derive(std.Json)
+pub struct SnapshotRecord {
+    pub version: u64 = SNAPSHOT_VERSION
+    pub root: str
+    pub scanned_at_unix: u32
+    pub scan_ms: u64
+    pub total_bytes: u64
+    pub bloat_bytes: u64
+    pub cleanup_estimate_bytes: u64
+    pub trash_estimate_bytes: u64
+    pub folders: Vec<SnapshotFolder>
+    pub cleanup_categories: Vec<SnapshotCategory>
+}
+
+pub fn snapshot_from_disk(d: Disk, scan_ms: u64) -> SnapshotRecord {
+    let (cleanup, trash) = menu_estimate_for_disk(d, 0)
+    SnapshotRecord {
+        root: d.root.clone(),
+        scanned_at_unix: d.now,
+        scan_ms,
+        total_bytes: d.bytes(0),
+        bloat_bytes: d.bloat(0),
+        cleanup_estimate_bytes: cleanup,
+        trash_estimate_bytes: trash,
+        folders: collect_snapshot_folders(d, 0, 0),
+        cleanup_categories: collect_snapshot_categories(d),
+    }
+}
+
+fn collect_snapshot_categories(d: Disk) -> Vec<SnapshotCategory> {
+    let rows: Vec<SnapshotCategory> = []
+    for k in KINDS {
+        let s = d.sums[k.ix()]
+        if s.bytes > 0 || s.count > 0 { rows.push(SnapshotCategory { category: k.label(), bytes: s.bytes, count: s.count }) }
+    }
+    rows
+}
+
+fn collect_snapshot_folders(d: Disk, node: u32, depth: u64) -> Vec<SnapshotFolder> {
+    let rows: Vec<SnapshotFolder> = []
+    collect_folder_rows(d, node, depth, mut rows)
+    let top = top_folders_by_bytes(d, SNAPSHOT_TOP_FOLDERS)
+    merge_folder_rows(mut rows, top)
+    rows.sort_by { (a: SnapshotFolder, b: SnapshotFolder) -> Ordering => b.bytes.cmp(a.bytes) }
+    if rows.len() > SNAPSHOT_TOP_FOLDERS + 32 { rows.truncate(SNAPSHOT_TOP_FOLDERS + 32) }
+    rows
+}
+
+fn merge_folder_rows(mut rows: Vec<SnapshotFolder>, add: Vec<SnapshotFolder>) {
+    for f in add {
+        if folder_bytes(rows, f.path) == 0 { rows.push(SnapshotFolder { path: f.path.clone(), bytes: f.bytes }) }
+    }
+}
+
+fn folder_bytes(rows: Vec<SnapshotFolder>, path: str) -> u64 {
+    for f in rows { if f.path == path { return f.bytes } }
+    0
+}
+
+fn collect_folder_rows(d: Disk, node: u32, depth: u64, mut rows: Vec<SnapshotFolder>) {
+    if node != 0 && d.is_dir(node) {
+        let p = d.path(node)
+        if folder_bytes(rows, p) == 0 { rows.push(SnapshotFolder { path: p, bytes: d.bytes(node) }) }
+    }
+    if depth >= SNAPSHOT_FOLDER_DEPTH { return }
+    let child = d.nodes[node.to_u64()].first
+    while child != NONE {
+        if d.is_dir(child) { collect_folder_rows(d, child, depth + 1, mut rows) }
+        child = d.nodes[child.to_u64()].next
+    }
+}
+
+fn top_folders_by_bytes(d: Disk, cap: u64) -> Vec<SnapshotFolder> {
+    let rows: Vec<SnapshotFolder> = []
+    for i in 1..d.nodes.len() {
+        let n = i.to_u32()
+        if d.is_dir(n) && d.bytes(n) > 0 {
+            rows.push(SnapshotFolder { path: d.path(n), bytes: d.bytes(n) })
+        }
+    }
+    rows.sort_by { (a: SnapshotFolder, b: SnapshotFolder) -> Ordering => b.bytes.cmp(a.bytes) }
+    if rows.len() > cap { rows.truncate(cap) }
+    rows
+}
+
+fn dir_entry_name(e: std.sys.DirEntry) -> str {
+    std.text.show(e).split("name: ")[1].split(",")[0].clone()
+}
+
+pub fn save_snapshot(state_dir: str, snap: SnapshotRecord, read: ReadRoots) -> Result<str, str> needs { std.sys.Fs, std.os.Libc, std.sys.FsSys, std.sys.Env } fails { std.sys.IoError } {
+    if !read.allows(snap.root) { return .Err("snapshot root is outside granted read paths") }
+    let bucket = snapshot_bucket(snap.root)
+    let dir = "$state_dir/$bucket"
+    std.sys.Fs.make_dir_all(dir)?
+    let file = "$dir/${snap.scanned_at_unix}.json"
+    let json = std.json.encode(snap)
+    std.sys.Fs.write(file, std.bytes.of_str(json))?
+    prune_snapshots(dir)?
+    return .Ok(file)
+}
+
+pub fn prune_snapshots(dir: str) -> Result<(), str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .Ok(()) }
+    let files: Vec<str> = []
+    for e in entries {
+        let name = dir_entry_name(e)
+        if name.ends_with(".json") { files.push(name) }
+    }
+    if files.len() <= MAX_SNAPSHOTS_PER_ROOT { return .Ok(()) }
+    files.sort_by { (a: str, b: str) -> Ordering => b.cmp(a) }
+    for i in MAX_SNAPSHOTS_PER_ROOT..files.len() {
+        let path = "$dir/${files[i]}"
+        let _ = std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+    }
+    return .Ok(())
+}
+
+pub fn load_snapshot_file(path: str) -> Result<SnapshotRecord, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let text = std.text.from_utf8_lossy(raw)
+    match try std.json.decode<SnapshotRecord>(text) {
+        .Ok(s) => .Ok(s)
+        .Err(_) => .Err("invalid snapshot json")
+    }
+}
+
+pub fn list_snapshot_files(state_dir: str, root_filter: Option<str>) -> Vec<SnapshotMeta> needs { std.sys.Fs } {
+    let metas: Vec<SnapshotMeta> = []
+    let buckets = std.sys.Fs.list(state_dir) catch { std.sys.IoError { .. } => return metas }
+    for be in buckets {
+        let bucket = dir_entry_name(be)
+        let dir = "$state_dir/$bucket"
+        let files = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for fe in files {
+            let file = dir_entry_name(fe)
+            if !file.ends_with(".json") { continue }
+            let path = "$dir/$file"
+            match load_snapshot_file(path) catch { std.sys.IoError { .. } => .Err("io") } {
+                .Ok(snap) => {
+                    if root_filter is .Some(want) && snap.root != want { continue }
+                    metas.push(SnapshotMeta {
+                        root: snap.root.clone(),
+                        scanned_at_unix: snap.scanned_at_unix,
+                        path: path.clone(),
+                        total_bytes: snap.total_bytes,
+                    })
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    metas.sort_by { (a: SnapshotMeta, b: SnapshotMeta) -> Ordering => b.scanned_at_unix.cmp(a.scanned_at_unix) }
+    metas
+}
+
+@derive(std.Json)
+pub struct SnapshotMeta {
+    pub root: str
+    pub scanned_at_unix: u32
+    pub path: str
+    pub total_bytes: u64
+}
+
+pub fn pick_snapshot(state_dir: str, root: str, since: str, now: u32) -> Result<SnapshotRecord, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let metas = list_snapshot_files(state_dir, .Some(root.clone()))
+    if metas.is_empty() { return .Err("no snapshots for $root") }
+    if since == "last" { return load_snapshot_file(metas[0].path)? }
+    let target = parse_since(since, now)?
+    let best: Option<str> = .None
+    let best_at: u32 = 0
+    for m in metas {
+        if m.scanned_at_unix <= target && m.scanned_at_unix >= best_at {
+            best_at = m.scanned_at_unix
+            best = .Some(m.path.clone())
+        }
+    }
+    if best is .Some(path) { load_snapshot_file(path)? } else { return .Err("no snapshot at or before the requested time") }
+}
+
+fn try_u64(text: str) -> Option<u64> {
+    try {
+        return .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Overflow { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+fn parse_since(since: str, now: u32) -> Result<u32, str> {
+    if since == "last" { return .Ok(now) }
+    if since.ends_with("h") {
+        let n = since[0..since.len() - 1]
+        if try_u64(n) is .Some(hours) {
+            let secs = std.num.min(now, (hours * 3600).to_u32())
+            return .Ok(now - secs)
+        }
+    }
+    if try_u64(since) is .Some(secs) { return .Ok(secs.to_u32()) }
+    return .Err("since must be \"last\", a unix time, or a duration like \"24h\"")
+}
+
+@derive(std.Json)
+pub struct FolderChange {
+    pub path: str
+    pub bytes_before: u64
+    pub bytes_after: u64
+    pub delta: i64
+}
+
+@derive(std.Json)
+pub struct ChangesReport {
+    pub path: str
+    pub scanned_at_unix: u32
+    pub from_cache: bool
+    pub baseline_scanned_at_unix: u32
+    pub baseline_file: str
+    pub total_bytes_before: u64
+    pub total_bytes_after: u64
+    pub total_delta: i64
+    pub folders: Vec<FolderChange>
+    pub new_large_folders: Vec<SnapshotFolder>
+}
+
+pub fn diff_snapshots(baseline: SnapshotRecord, after: SnapshotRecord, limit: u64, min_delta: u64) -> ChangesReport {
+    let changes: Vec<FolderChange> = []
+    for f in after.folders {
+        let b = folder_bytes(baseline.folders, f.path)
+        let delta = f.bytes.to_i64() - b.to_i64()
+        if delta.unsigned_abs() >= min_delta { changes.push(FolderChange { path: f.path.clone(), bytes_before: b, bytes_after: f.bytes, delta }) }
+    }
+    for f in baseline.folders {
+        if folder_bytes(after.folders, f.path) == 0 && f.bytes >= min_delta {
+            changes.push(FolderChange { path: f.path.clone(), bytes_before: f.bytes, bytes_after: 0, delta: 0 - f.bytes.to_i64() })
+        }
+    }
+    changes.sort_by { (a: FolderChange, b: FolderChange) -> Ordering => b.delta.unsigned_abs().cmp(a.delta.unsigned_abs()) }
+    if changes.len() > limit { changes.truncate(limit) }
+    let new_large: Vec<SnapshotFolder> = []
+    for f in after.folders {
+        if folder_bytes(baseline.folders, f.path) == 0 && f.bytes >= min_delta {
+            new_large.push(SnapshotFolder { path: f.path.clone(), bytes: f.bytes })
+        }
+    }
+    new_large.sort_by { (a: SnapshotFolder, b: SnapshotFolder) -> Ordering => b.bytes.cmp(a.bytes) }
+    if new_large.len() > limit { new_large.truncate(limit) }
+    ChangesReport {
+        path: after.root.clone(),
+        scanned_at_unix: after.scanned_at_unix,
+        from_cache: false,
+        baseline_scanned_at_unix: baseline.scanned_at_unix,
+        baseline_file: "",
+        total_bytes_before: baseline.total_bytes,
+        total_bytes_after: after.total_bytes,
+        total_delta: after.total_bytes.to_i64() - baseline.total_bytes.to_i64(),
+        folders: move changes,
+        new_large_folders: move new_large,
+    }
+}
+
+fn menu_estimate_for_disk(d: Disk, scope: u32) -> (u64, u64) {
+    let (cleanup, trash) = (0u64, 0u64)
+    for it in d.items {
+        if it.gone || it.inspect_only { continue }
+        if scope != 0 && !d.under(it.node, scope) { continue }
+        if it.kind.drains() { cleanup += d.bytes(it.node) }
+        else if it.kind == .Trash { trash += d.bytes(it.node) }
+    }
+    (cleanup, trash)
+}

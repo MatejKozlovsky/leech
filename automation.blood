@@ -18,24 +18,173 @@ pub fn ReadRoots.add(mut r: ReadRoots, path: str) -> Result<str, str> needs { st
     .Ok(resolved)
 }
 
-/// Parses `leech mcp` flags. Unknown flags are errors.
-pub fn ReadRoots.parse_mcp_flags(args: [str]) -> Result<ReadRoots, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
-    let r = ReadRoots.new()
+/// Roots granted by `--automation-write-root` for destructive maintenance tools.
+pub struct WriteRoots { pub roots: Vec<str> = [] }
+
+pub fn WriteRoots.new() -> WriteRoots { WriteRoots {} }
+
+pub fn WriteRoots.add(mut w: WriteRoots, path: str) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let resolved = resolve_root(path)?
+    if w.roots.contains(resolved.clone()) { return .Ok(resolved) }
+    w.roots.push(resolved.clone())
+    .Ok(resolved)
+}
+
+pub fn WriteRoots.allows(w: WriteRoots, path: str) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    if w.roots.is_empty() { return false }
+    match resolve_scan_path(ReadRoots { roots: w.roots.clone() }, path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Launch configuration for `leech mcp` (stdio or HTTP).
+pub struct McpLaunch {
+    pub read: ReadRoots
+    pub write: WriteRoots
+    pub state_dir: str
+    pub protect: Vec<str>
+    pub allow_delete: bool
+    pub allow_permanent_delete: bool
+    pub allow_snapshot_delete: bool
+    pub http_bind: Option<str> = .None
+    pub token_file: Option<str> = .None
+    pub print_launchd: bool = false
+}
+
+pub fn McpLaunch.clone_for_http(l: McpLaunch) -> McpLaunch {
+    let read_roots: Vec<str> = []
+    for p in l.read.roots { read_roots.push(p.clone()) }
+    let write_roots: Vec<str> = []
+    for p in l.write.roots { write_roots.push(p.clone()) }
+    let protect_copy: Vec<str> = []
+    for p in l.protect { protect_copy.push(p.clone()) }
+    McpLaunch {
+        read: ReadRoots { roots: read_roots },
+        write: WriteRoots { roots: write_roots },
+        state_dir: l.state_dir.clone(),
+        protect: protect_copy,
+        allow_delete: l.allow_delete,
+        allow_permanent_delete: l.allow_permanent_delete,
+        allow_snapshot_delete: l.allow_snapshot_delete,
+        http_bind: l.http_bind.clone(),
+        token_file: l.token_file.clone(),
+        print_launchd: l.print_launchd,
+    }
+}
+
+pub fn McpLaunch.read_only_demo() -> McpLaunch needs { std.sys.Env } {
+    McpLaunch {
+        read: ReadRoots.new(),
+        write: WriteRoots.new(),
+        state_dir: default_mcp_state_dir(),
+        protect: default_protect_paths(),
+        allow_delete: false,
+        allow_permanent_delete: false,
+        allow_snapshot_delete: false,
+    }
+}
+
+pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let read = ReadRoots.new()
+    let write = WriteRoots.new()
+    let protect: Vec<str> = default_protect_paths()
+    let state_dir_slot = ""
+    let http_bind_slot: Option<str> = .None
+    let token_file_slot: Option<str> = .None
+    let allow_delete_flag = false
+    let allow_permanent_delete_flag = false
+    let allow_snapshot_delete_flag = false
+    let print_launchd_flag = false
     let i: u64 = 0
     while i < args.len() {
         let flag = args[i]
         if flag == "--headless" { i += 1; continue }
+        if flag == "--print-launchd-plist" { print_launchd_flag = true; i += 1; continue }
+        if flag == "--allow-delete" { allow_delete_flag = true; i += 1; continue }
+        if flag == "--allow-permanent-delete" { allow_permanent_delete_flag = true; i += 1; continue }
+        if flag == "--allow-snapshot-delete" { allow_snapshot_delete_flag = true; i += 1; continue }
         if flag == "--automation-read-root" {
             if i + 1 >= args.len() { return .Err("missing value for --automation-read-root") }
             i += 1
-            match r.add(args[i]) {
+            match ReadRoots.add(mut read, args[i]) {
                 .Ok(_) => { i += 1; continue }
                 .Err(problem) => return .Err(problem)
             }
         }
+        if flag == "--automation-write-root" {
+            if i + 1 >= args.len() { return .Err("missing value for --automation-write-root") }
+            i += 1
+            match WriteRoots.add(mut write, args[i]) {
+                .Ok(_) => { i += 1; continue }
+                .Err(problem) => return .Err(problem)
+            }
+        }
+        if flag == "--state-dir" {
+            if i + 1 >= args.len() { return .Err("missing value for --state-dir") }
+            i += 1
+            state_dir_slot = args[i].clone()
+            i += 1
+            continue
+        }
+        if flag == "--protect" {
+            if i + 1 >= args.len() { return .Err("missing value for --protect") }
+            i += 1
+            match resolve_root(args[i]) {
+                .Ok(p) => { protect.push(p); i += 1; continue }
+                .Err(problem) => return .Err(problem)
+            }
+        }
+        if flag == "--http" {
+            if i + 1 >= args.len() { return .Err("missing value for --http") }
+            i += 1
+            http_bind_slot = .Some(args[i].clone())
+            i += 1
+            continue
+        }
+        if flag == "--token-file" {
+            if i + 1 >= args.len() { return .Err("missing value for --token-file") }
+            i += 1
+            token_file_slot = .Some(args[i].clone())
+            i += 1
+            continue
+        }
         return .Err("unknown flag: $flag")
     }
-    .Ok(r)
+    if allow_permanent_delete_flag && !allow_delete_flag { return .Err("--allow-permanent-delete requires --allow-delete") }
+    if allow_snapshot_delete_flag && !allow_delete_flag { return .Err("--allow-snapshot-delete requires --allow-delete") }
+    if http_bind_slot is .Some(_) && token_file_slot is .None { return .Err("HTTP mode requires --token-file") }
+    let state_dir = if state_dir_slot == "" { default_mcp_state_dir() } else { state_dir_slot }
+    .Ok(McpLaunch {
+        read,
+        write,
+        state_dir,
+        protect,
+        allow_delete: allow_delete_flag,
+        allow_permanent_delete: allow_permanent_delete_flag,
+        allow_snapshot_delete: allow_snapshot_delete_flag,
+        http_bind: http_bind_slot,
+        token_file: token_file_slot,
+        print_launchd: print_launchd_flag,
+    })
+}
+
+pub fn default_protect_paths() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home == "" { return [] }
+    [
+        std.path.join(home, "Library/Containers"),
+        std.path.join(home, "Library/Group Containers"),
+        std.path.join(home, "Library/Developer/CoreSimulator"),
+    ]
+}
+
+/// Parses legacy `leech mcp` read roots only.
+pub fn ReadRoots.parse_mcp_flags(args: [str]) -> Result<ReadRoots, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    match McpLaunch.parse(args) {
+        .Ok(l) => .Ok(l.read)
+        .Err(e) => .Err(e)
+    }
 }
 
 /// True when `path` is absolute, free of `..`, resolves inside a granted root, and exists.
@@ -330,4 +479,113 @@ pub struct AgentFolders {
 
 pub fn agent_folders(r: ReadRoots) -> AgentFolders {
     AgentFolders { read_roots: r.roots.clone(), unrestricted: false }
+}
+
+@derive(std.Json)
+pub struct AgentFoldersFull {
+    pub read_roots: Vec<str>
+    pub write_roots: Vec<str>
+    pub state_dir: str
+    pub delete_enabled: bool
+    pub snapshot_delete_enabled: bool
+}
+
+pub fn agent_folders_full(l: McpLaunch) -> AgentFoldersFull {
+    AgentFoldersFull {
+        read_roots: l.read.roots.clone(),
+        write_roots: l.write.roots.clone(),
+        state_dir: l.state_dir.clone(),
+        delete_enabled: l.allow_delete,
+        snapshot_delete_enabled: l.allow_snapshot_delete,
+    }
+}
+
+/// Locates a scanned folder node for an absolute path under `d.root`.
+pub fn disk_node_at(move d: Disk, abs_path: str) -> (Disk, Option<u32>) {
+    let canon = strip_slash(abs_path)
+    let root = strip_slash(d.root)
+    if canon == root { return (d, .Some(0)) }
+    if !under_root(canon, root) { return (d, .None) }
+    let rel = if canon.len() > root.len() { canon[root.len() + 1..canon.len()].clone() } else { return (d, .None) }
+    let node: u32 = 0
+    for part in rel.split("/") {
+        if part == "" { continue }
+        node = find_child_named(d, node, part) ?? return (d, .None)
+    }
+    (d, .Some(node))
+}
+
+fn find_child_named(d: Disk, parent: u32, name: str) -> Option<u32> {
+    let child = d.nodes[parent.to_u64()].first
+    while child != NONE {
+        if d.name(child) == name { return .Some(child) }
+        child = d.nodes[child.to_u64()].next
+    }
+    .None
+}
+
+/// Runs a full disk scan and returns the finished `Disk` plus elapsed milliseconds.
+pub fn finish_scan_disk(root: str, now: u32) -> (Disk, u64) needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
+    let scan_root = real_root(root)
+    let d = Disk.new(scan_root, now)
+    let scan = Scan.new()
+    scan.linux_environment()
+    defer (move scan).close()
+    let start = std.perf.now_ns()
+    scope {
+        let reader = fork { scan.run(scan_root) }
+        while scan.merge_into(mut d, 1_000_000_000) { let _ = try { std.tasks.sleep(std.time.millis(2))? } catch { std.tasks.Cancelled { .. } => break } }
+        reader.join_ok()
+    }
+    d.finish()
+    ((move d), (std.perf.now_ns() - start) / 1_000_000)
+}
+
+@derive(std.Json)
+pub struct ScanEnvelope {
+    pub scanned_at_unix: u32
+    pub from_cache: bool
+    pub scan_ms: u64
+}
+
+pub fn summary_at_scope(d: Disk, scope: u32, scan_ms: u64, scanned_at: u32, from_cache: bool, display_path: str) -> DiskScanSummary {
+    let (cleanup, trash) = menu_estimate_scope(d, scope)
+    DiskScanSummary {
+        path: if scope == 0 { d.root.clone() } else { d.path(scope) },
+        total_bytes: d.bytes(scope),
+        bloat_bytes: d.bloat(scope),
+        files: d.files,
+        nodes: d.nodes.len(),
+        denied: d.denied,
+        skipped: d.skipped,
+        incomplete: d.nodes[scope.to_u64()].incomplete,
+        scan_ms,
+        cleanup_estimate_bytes: cleanup,
+        trash_estimate_bytes: trash,
+    }
+}
+
+fn menu_estimate_scope(d: Disk, scope: u32) -> (u64, u64) {
+    let (cleanup, trash) = (0u64, 0u64)
+    for it in d.items {
+        if it.gone || it.inspect_only { continue }
+        if scope != 0 && !d.under(it.node, scope) { continue }
+        if it.kind.drains() { cleanup += d.bytes(it.node) }
+        else if it.kind == .Trash { trash += d.bytes(it.node) }
+    }
+    (cleanup, trash)
+}
+
+pub fn path_protected(path: str, protect: Vec<str>) -> bool {
+    for p in protect {
+        if path == p || under_root(path, p) || under_root(p, path) { return true }
+    }
+    false
+}
+
+pub fn secrets_equal(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() { diff = diff | (a.byte(i) ^ b.byte(i)) }
+    diff == 0
 }

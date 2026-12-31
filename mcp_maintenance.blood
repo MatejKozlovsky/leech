@@ -1,0 +1,470 @@
+/// Maintenance planning, gated cleanup, and Time Machine snapshot helpers for MCP.
+namespace leech
+
+pub const PLAN_TTL_SECONDS: u32 = 600
+
+pub enum TmutilBackend {
+    Real
+    Fake { snapshots: Vec<LocalSnapshot>, delete_fail: bool }
+}
+
+pub fn tmutil_list_backend(be: TmutilBackend, volume: str) -> Vec<LocalSnapshot> needs { std.sys.Process } {
+    match be {
+        .Fake { snapshots: snaps, .. } => snaps.clone()
+        .Real => tmutil_list(volume)
+    }
+}
+
+pub fn tmutil_delete_backend(be: TmutilBackend, date: str) -> Result<(), str> needs { std.sys.Process } {
+    match be {
+        .Fake { delete_fail: fail, .. } => fake_tmutil_delete(fail)
+        .Real => tmutil_delete_one(date)
+    }
+}
+
+fn fake_tmutil_delete(fail: bool) -> Result<(), str> {
+    let out = if fail == true { fail_delete() } else { ok_delete() }
+    out
+}
+
+fn fail_delete() -> Result<(), str> { .Err("boom") }
+fn ok_delete() -> Result<(), str> { .Ok(()) }
+
+@derive(std.Json)
+pub struct LocalSnapshot {
+    pub id: str
+    pub date: str
+    pub kind: str
+    pub deletable: bool
+    pub bytes: Option<u64> = .None
+    pub note: str = ""
+}
+
+pub fn tmutil_list(volume: str) -> Vec<LocalSnapshot> needs { std.sys.Process } {
+    if std.os.target_os() != 1 { return [] }
+    let vol = if volume == "" { "/" } else { volume.clone() }
+    let cmd = std.sys.command("/usr/bin/tmutil")
+    std.sys.arg(mut cmd, "listlocalsnapshots")
+    std.sys.arg(mut cmd, vol)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return [] }
+    let code_ok = out.status is .Code { code: 0 }
+    if !code_ok { return [] }
+    parse_tmutil_lines(out.stdout)
+}
+
+fn parse_tmutil_lines(text: str) -> Vec<LocalSnapshot> {
+    let rows: Vec<LocalSnapshot> = []
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t == "" || !t.starts_with("com.apple.") { continue }
+        let kind = classify_snapshot_id(t)
+        rows.push(LocalSnapshot {
+            id: t.clone(),
+            date: snapshot_date_from_id(t),
+            kind: kind.label(),
+            deletable: kind == .TimeMachine,
+            bytes: .None,
+            note: snapshot_note(kind),
+        })
+    }
+    rows
+}
+
+@derive(Eq)
+priv enum SnapshotClass { TimeMachine, OsUpdate, Other }
+
+fn SnapshotClass.label(k: SnapshotClass) -> str {
+    match k {
+        .TimeMachine => "timemachine"
+        .OsUpdate => "os.update"
+        .Other => "other"
+    }
+}
+
+fn snapshot_note(kind: SnapshotClass) -> str {
+    if kind == .TimeMachine {
+        return "Local Time Machine snapshot; per-snapshot size usually requires root"
+    }
+    if kind == .OsUpdate {
+        return "macOS update snapshot; never deleted by Leech MCP"
+    }
+    "Unsupported local snapshot class"
+}
+
+fn classify_snapshot_id(id: str) -> SnapshotClass {
+    if id.starts_with("com.apple.TimeMachine.") { return .TimeMachine }
+    if id.starts_with("com.apple.os.update") { return .OsUpdate }
+    .Other
+}
+
+fn snapshot_date_from_id(id: str) -> str {
+    let parts = id.split(".")
+    if parts.len() == 0 { return id.clone() }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn tmutil_delete_one(date: str) -> Result<(), str> needs { std.sys.Process } {
+    if std.os.target_os() != 1 { return .Err("local snapshots are macOS-only") }
+    if date.contains("os.update") { return .Err("refusing non-TimeMachine snapshot") }
+    let cmd = std.sys.command("/usr/bin/tmutil")
+    std.sys.arg(mut cmd, "deletelocalsnapshots")
+    std.sys.arg(mut cmd, date.clone())
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .Err("tmutil failed to start") }
+    if out.status is .Code { code: 0 } {
+        return .Ok(())
+    }
+    .Err(out.stderr.trim())
+}
+
+@derive(std.Json)
+pub struct DiskStatus {
+    pub path: str
+    pub total_bytes: u64
+    pub used_bytes: u64
+    pub free_bytes: u64
+    pub available_bytes: u64
+    pub capacity_percent: f64
+    pub status_level: str
+    pub swap_used_bytes: Option<u64>
+    pub swap_total_bytes: Option<u64>
+    pub local_snapshot_count: u64
+    pub volume_label: str
+    pub notes: Vec<str>
+}
+
+fn disk_status_path(read: ReadRoots, path: str) -> Result<str, str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    if path == "" && !read.roots.is_empty() {
+        let root = read.roots[0]
+        return .Ok(root.clone())
+    }
+    read.resolve(path)
+}
+
+fn disk_status_level(free: u64, warn_free_bytes: u64) -> str {
+    if free <= warn_free_bytes { return "critical" }
+    if free <= warn_free_bytes * 2 { return "warn" }
+    "ok"
+}
+
+fn platform_disk_notes() -> Vec<str> {
+    let rows: Vec<str> = []
+    rows.push("Volume metadata is platform-specific")
+    rows
+}
+
+pub fn disk_status(
+    read: ReadRoots,
+    path: str,
+    warn_free_bytes: u64,
+    tm: TmutilBackend,
+) -> Result<DiskStatus, str> needs { Volume, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let resolved = disk_status_path(read, path)?
+    let space = space_of(real_root(resolved.clone()))
+    let used = if space.total > space.free { space.total - space.free } else { 0 }
+    let pct = if space.total > 0 { (used.to_f64() / space.total.to_f64()) * 100.0 } else { 0.0 }
+    let level = disk_status_level(space.free, warn_free_bytes)
+    let snaps = tmutil_list_backend(tm, resolved.clone())
+    return .Ok(DiskStatus {
+        path: resolved,
+        total_bytes: space.total,
+        used_bytes: used,
+        free_bytes: space.free,
+        available_bytes: space.free,
+        capacity_percent: pct,
+        status_level: level,
+        swap_used_bytes: .None,
+        swap_total_bytes: .None,
+        local_snapshot_count: snaps.len(),
+        volume_label: "",
+        notes: platform_disk_notes(),
+    })
+}
+
+@derive(std.Json)
+pub struct ReclaimRow {
+    pub id: str
+    pub path: str
+    pub bytes: Option<u64>
+    pub category: str
+    pub reason: str
+    pub risk: str
+    pub age_days: Option<u64>
+    pub inspect_only: bool
+}
+
+@derive(std.Json)
+pub struct ReclaimEstimate {
+    pub path: str
+    pub scanned_at_unix: u32
+    pub from_cache: bool
+    pub rows: Vec<ReclaimRow>
+}
+
+pub fn reclaim_estimate(move acquired: AcquiredScan, tm: TmutilBackend, limit: u64) -> ReclaimEstimate needs { std.sys.Process } {
+    let disk = acquired.disk
+    let f = Filters { size: 0, age: 0, categories: 0, query: "", trees: false }
+    let cleanup = cleanup_candidates(mut disk, f, false)
+    let rows = reclaim_rows(cleanup, tm, acquired.resolved_path, limit)
+    ReclaimEstimate {
+        path: acquired.resolved_path.clone(),
+        scanned_at_unix: acquired.scanned_at_unix,
+        from_cache: acquired.from_cache,
+        rows,
+    }
+}
+
+fn reclaim_rows(cleanup: Vec<CleanupRow>, tm: TmutilBackend, root: str, limit: u64) -> Vec<ReclaimRow> needs { std.sys.Process } {
+    let rows: Vec<ReclaimRow> = []
+    for c in cleanup {
+        if rows.len() >= limit { break }
+        if !c.matched { continue }
+        rows.push(ReclaimRow {
+            id: c.path.clone(),
+            path: c.path.clone(),
+            bytes: .Some(c.bytes),
+            category: c.category.clone(),
+            reason: c.reason.clone(),
+            risk: reclaim_risk(c.inspect_only, c.removable),
+            age_days: .Some(c.age_days),
+            inspect_only: c.inspect_only,
+        })
+    }
+    for snap in tmutil_list_backend(tm, root) {
+        if rows.len() >= limit { break }
+        rows.push(ReclaimRow {
+            id: snap.id.clone(),
+            path: snap.id.clone(),
+            bytes: snap.bytes,
+            category: "local_snapshot",
+            reason: snap.note.clone(),
+            risk: snapshot_risk(snap.deletable),
+            age_days: .None,
+            inspect_only: !snap.deletable,
+        })
+    }
+    rows
+}
+
+fn snapshot_risk(deletable: bool) -> str {
+    if deletable { return "review" }
+    "dangerous"
+}
+
+fn reclaim_risk(inspect_only: bool, removable: bool) -> str {
+    if inspect_only { return "review" }
+    if removable { return "safe-rebuildable" }
+    "review"
+}
+
+@derive(std.Json)
+pub struct PlanItem {
+    pub path: str
+    pub bytes: u64
+    pub modified_unix: u32
+    pub method: str
+    pub snapshot_date: Option<str>
+}
+
+@derive(std.Json)
+pub struct CleanupPlan {
+    pub plan_id: str
+    pub confirm_phrase: str
+    pub expires_at_unix: u32
+    pub items: Vec<PlanItem>
+}
+
+@derive(std.Json)
+pub struct PlanCleanupResult {
+    pub plan_id: str
+    pub confirm_phrase: str
+    pub expires_at_unix: u32
+    pub items: Vec<PlanItem>
+    pub rejected: Vec<str>
+}
+
+pub struct PlanStore { pub plans: Vec<StoredPlan> }
+
+pub struct StoredPlan { pub plan: CleanupPlan, pub item_hash: str }
+
+pub fn plan_store_copy(s: PlanStore) -> PlanStore {
+    let v: Vec<StoredPlan> = []
+    for p in s.plans { v.push(p.clone()) }
+    PlanStore { plans: v }
+}
+
+pub fn plan_cleanup(
+    launch: McpLaunch,
+    move store: PlanStore,
+    items: Vec<str>,
+    method: str,
+    now: u32,
+    _tm: TmutilBackend,
+) -> Result<(PlanCleanupResult, PlanStore), str> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Process } {
+    if !launch.allow_delete { return .Err("delete tools are disabled; start with --allow-delete and write roots") }
+    let accepted: Vec<PlanItem> = []
+    let rejected: Vec<str> = []
+    for raw in items {
+        if raw.starts_with("com.apple.") {
+            if classify_snapshot_id(raw) != .TimeMachine { rejected.push("$raw: snapshot class not deletable"); continue }
+            if !launch.allow_snapshot_delete { rejected.push("$raw: --allow-snapshot-delete required"); continue }
+            accepted.push(PlanItem { path: raw.clone(), bytes: 0, modified_unix: now, method: "snapshot", snapshot_date: .Some(snapshot_date_from_id(raw)) })
+            continue
+        }
+        if !launch.write.allows(raw) { rejected.push("$raw: outside write roots"); continue }
+        if path_protected(raw, launch.protect) { rejected.push("$raw: protected path"); continue }
+        if !(std.sys.Fs.exists(raw) ?? false) { rejected.push("$raw: missing"); continue }
+        if git_dirty(raw) { rejected.push("$raw: git worktree has local changes"); continue }
+        let st = std.sys.zero_stat()
+        if std.os.lstat_code(raw, mut st) != 0 { rejected.push("$raw: cannot stat"); continue }
+        accepted.push(PlanItem {
+            path: raw.clone(),
+            bytes: std.sys.stat_size(st).to_u64(),
+            modified_unix: std.sys.stat_mtime(st).sec.to_u32(),
+            method: method.clone(),
+            snapshot_date: .None,
+        })
+    }
+    if accepted.is_empty() { return .Err("no valid plan items") }
+    let plan_id = "plan-${now}-${plan_items_hash(accepted).len()}"
+    let phrase = "DELETE ${accepted.len()} ITEMS NOW"
+    let plan = CleanupPlan { plan_id: plan_id.clone(), confirm_phrase: phrase.clone(), expires_at_unix: now + PLAN_TTL_SECONDS, items: accepted }
+    let hash = plan_items_hash(plan.items)
+    let plans = store.plans
+    plans.push(StoredPlan { plan: plan.clone(), item_hash: hash })
+    return .Ok((PlanCleanupResult { plan_id, confirm_phrase: phrase, expires_at_unix: plan.expires_at_unix, items: plan.items, rejected }, PlanStore { plans }))
+}
+
+fn plan_items_hash(items: Vec<PlanItem>) -> str {
+    let out = ""
+    for it in items {
+        if out != "" { out.push("|") }
+        out.push("${it.path}:${it.bytes}:${it.modified_unix}")
+    }
+    out
+}
+
+fn git_dirty(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(if std.os.linux() { "env" } else { "/usr/bin/env" })
+    if std.os.linux() { std.sys.arg(mut cmd, "git") } else { std.sys.arg(mut cmd, "/usr/bin/git") }
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, path.clone())
+    std.sys.arg(mut cmd, "status")
+    std.sys.arg(mut cmd, "--porcelain")
+    if try { std.sys.Process.run_status(cmd)? } is .Ok(out) {
+        if out.status is .Code { code: 0 } {
+            return out.stdout.trim() != ""
+        }
+    }
+    false
+}
+
+@derive(std.Json)
+pub struct ApplyItemResult { pub path: str, pub ok: bool, pub message: str, pub bytes: u64 }
+
+@derive(std.Json)
+pub struct ApplyCleanupResult { pub plan_id: str, pub freed_bytes: u64, pub free_before: u64, pub free_after: u64, pub items: Vec<ApplyItemResult> }
+
+pub fn apply_cleanup(
+    launch: McpLaunch,
+    move store: PlanStore,
+    plan_id: str,
+    confirm: str,
+    permanent: bool,
+    now: u32,
+    tm: TmutilBackend,
+) -> Result<(ApplyCleanupResult, PlanStore), str> needs { Volume, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.FsSys, std.sys.Env } {
+    let idx = find_plan(store, plan_id) ?? return .Err("unknown plan_id")
+    let stored = store.plans[idx].clone()
+    if now > stored.plan.expires_at_unix { return .Err("plan expired") }
+    if confirm != stored.plan.confirm_phrase { return .Err("confirm phrase mismatch") }
+    if permanent && !launch.allow_permanent_delete { return .Err("permanent delete not enabled") }
+    let free_before = space_of("/").free
+    let freed: u64 = 0
+    let results: Vec<ApplyItemResult> = []
+    for it in stored.plan.items {
+        if !item_unchanged(it) {
+            results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: "size or mtime changed; aborted", bytes: it.bytes })
+            continue
+        }
+        let ok = apply_plan_item(it, permanent, tm)
+        if ok { freed += it.bytes }
+        results.push(ApplyItemResult { path: it.path.clone(), ok, message: apply_message(ok), bytes: it.bytes })
+        match append_audit(launch.state_dir, now, it.path.clone(), it.bytes, ok) catch { std.sys.IoError { .. } => .Err("audit io") } {
+            .Ok(()) => {}
+            .Err(_) => {}
+        }
+    }
+    let plans = remove_plan_at(store.plans, idx)
+    let free_after = space_of("/").free
+    return .Ok((ApplyCleanupResult { plan_id: plan_id.clone(), freed_bytes: freed, free_before, free_after, items: results }, PlanStore { plans }))
+}
+
+fn remove_plan_at(plans: Vec<StoredPlan>, skip: u64) -> Vec<StoredPlan> {
+    let kept: Vec<StoredPlan> = []
+    for i in 0..plans.len() {
+        if i != skip { kept.push(plans[i].clone()) }
+    }
+    kept
+}
+
+fn apply_plan_item(it: PlanItem, permanent: bool, tm: TmutilBackend) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if it.method == "snapshot" {
+        if it.snapshot_date is .Some(d) { return tmutil_delete_backend(tm, d.clone()) is .Ok(()) }
+        return false
+    }
+    if permanent { return remove_path(it.path.clone()) }
+    trash_path(it.path.clone()) == ""
+}
+
+fn apply_message(ok: bool) -> str {
+    if ok { return "ok" }
+    "failed"
+}
+
+fn find_plan(store: PlanStore, plan_id: str) -> Option<u64> {
+    for i in 0..store.plans.len() {
+        if store.plans[i].plan.plan_id == plan_id { return .Some(i) }
+    }
+    .None
+}
+
+fn item_unchanged(it: PlanItem) -> bool needs { std.os.Libc } {
+    if it.method == "snapshot" { return true }
+    let st = std.sys.zero_stat()
+    if std.os.lstat_code(it.path, mut st) != 0 { return false }
+    std.sys.stat_size(st).to_u64() == it.bytes && std.sys.stat_mtime(st).sec.to_u32() == it.modified_unix
+}
+
+fn remove_path(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        return true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn append_audit(state_dir: str, when: u32, path: str, bytes: u64, ok: bool) -> Result<(), str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(state_dir)?
+    let line = std.json.encode(AuditLine { ts: when, path: path.clone(), bytes, ok })
+    let file = "$state_dir/audit.jsonl"
+    let prev = std.sys.Fs.read(file) ?? []
+    let tail = std.bytes.of_str("$line\n")
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(prev.view_of())
+    buf.push_bytes(tail.view_of())
+    std.sys.Fs.write(file, buf.into_vec())?
+    return .Ok(())
+}
+
+@derive(std.Json)
+pub struct AuditLine { pub ts: u32, pub path: str, pub bytes: u64, pub ok: bool }
+
+pub fn summarize_scan(report: DiskScanSummary, envelope: ScanEnvelope) -> str {
+    let cache_tag = if envelope.from_cache { ", cache" } else { "" }
+    "Scan ${report.path}: ${size_text(report.total_bytes)} total, ${size_text(report.cleanup_estimate_bytes)} reclaimable estimate (${envelope.scan_ms} ms$cache_tag)"
+}
+
+pub fn summarize_changes(report: ChangesReport) -> str {
+    "Change since ${report.baseline_scanned_at_unix}: ${size_text(report.total_delta.unsigned_abs())} delta across ${report.folders.len()} folders"
+}
