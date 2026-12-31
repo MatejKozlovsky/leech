@@ -108,9 +108,36 @@ fn space_of(root: str) -> Space needs { Volume } {
     Space { total: block * std.bytes.load_u64_le(bytes, 8), free: block * std.bytes.load_u64_le(bytes, 24) }
 }
 
+/// Walk `path` (or its nearest existing ancestor) so `statfs` can see a real inode.
+priv fn nearest_existing_path(path: str) -> str needs { std.sys.Fs } {
+    let cur = if path == "" { return "/" } else { path.clone() }
+    while !(std.sys.Fs.exists(cur) ?? false) {
+        if cur == "/" { return "/" }
+        let parent = std.path.parent(cur) ?? return "/"
+        if parent == "" || parent == cur { return "/" }
+        cur = parent
+    }
+    cur
+}
+
+/// APFS reports `/Users` and similar paths as mounted on the data volume; `diskutil`
+/// and `tmutil` expect the user-facing root `/`.
+priv fn macos_volume_mount(mount: str) -> str {
+    if mount == "/System/Volumes/Data" { return "/" }
+    mount.clone()
+}
+
+/// Mount point that `diskutil` / `tmutil` accept for `path`.
+pub fn volume_mount_point(path: str) -> str needs { Volume, std.sys.Fs } {
+    let (mount, _) = volume_mount_info(path)
+    if mount != "" { return mount }
+    if path == "" { return "/" }
+    path.clone()
+}
+
 /// Mount point path and a short volume label for MCP `disk_status`.
 pub fn volume_mount_info(path: str) -> (str, str) needs { Volume, std.sys.Fs } {
-    let target = real_root(path)
+    let target = nearest_existing_path(path)
     let mount = target.clone()
     let label = path_last_name(target)
     if std.os.target_os() == 2 { return (mount, label) }
@@ -130,10 +157,11 @@ pub fn volume_mount_info(path: str) -> (str, str) needs { Volume, std.sys.Fs } {
     }
     let bytes: [u8] = raw.view_of()
     if std.os.target_os() == 1 {
-        // Darwin `struct statfs` (macOS arm64): f_mntonname @ 84, f_mntfromname @ 1108.
-        let mnton = cstr_field(bytes, 84, 1024)
-        let mntfrom = cstr_field(bytes, 1108, 1024)
-        mount = if mnton != "" { mnton } else { target }
+        // Darwin `struct statfs` (macOS arm64): f_fstypename @ 72 (16 bytes),
+        // then 4 bytes of padding, so f_mntonname @ 88 and f_mntfromname @ 1112.
+        let mnton = cstr_field(bytes, 88, 1024)
+        let mntfrom = cstr_field(bytes, 1112, 1024)
+        mount = macos_volume_mount(if mnton != "" { mnton } else { target })
         label = if path_last_name(mount) != "" { path_last_name(mount) } else { path_last_name(mntfrom) }
         return (mount, label)
     }

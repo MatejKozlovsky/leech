@@ -137,9 +137,8 @@ fn unencrypted_warning(encrypted: Option<bool>) -> Option<str> {
 
 fn target_encryption(target_dir: str) -> Option<bool> needs { Volume, std.sys.Fs, std.sys.Process } {
     if std.os.target_os() != 1 { return .None }
-    let (mount, _) = volume_mount_info(target_dir)
-    let probe = if mount != "" { mount } else { target_dir.clone() }
-    encryption_from_diskutil_plist(diskutil_plist(probe))
+    let probe = target_dir.clone()
+    encryption_from_diskutil_plist(diskutil_plist(volume_mount_point(probe)))
 }
 
 pub fn secret_basename(name: str) -> bool {

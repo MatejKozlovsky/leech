@@ -205,7 +205,7 @@ pub fn assemble_disk_report(
     let f = Filters { size: 0, age: 0, categories: 0, query: "", trees: false }
     let cleanup = cleanup_candidates(mut disk, f, false)
     let (proposed, skipped) = proposed_from_cleanup(cleanup, policy, cap)
-    let (mount_point, _) = volume_mount_info(path)
+    let mount_point = volume_mount_point(path)
     let mac = std.os.target_os() == 1
     let snap_vol = if mount_point != "" { mount_point.clone() } else { path.clone() }
     let snaps = tmutil_list_backend(tm, snap_vol)

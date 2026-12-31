@@ -691,7 +691,7 @@ fn run_explain_disk_usage(mut state: McpState, args: ExplainDiskArgs, now: u32) 
             let live = entry.disk.bytes(scope)
             state.cache = checkin_scan(move state.cache, cache_key, resolved_path.clone(), move entry, launch, now)
             let space = space_of(real_root(resolved_path.clone()))
-            let (mount_point, _) = volume_mount_info(resolved_path.clone())
+            let mount_point = volume_mount_point(resolved_path.clone())
             let mac = std.os.target_os() == 1
             let snaps = if mac { tmutil_list_backend(state.tm, if mount_point != "" { mount_point.clone() } else { resolved_path.clone() }) } else { [] }
             let plist = if mac { diskutil_plist(if mount_point != "" { mount_point.clone() } else { resolved_path.clone() }) } else { "" }

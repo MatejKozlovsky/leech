@@ -718,6 +718,16 @@ test "plan_move_archive zstd excludes secrets and returns archive_sha256" {
     }
 }
 
+test "volume_mount_point resolves macOS volume roots from subdirectories" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume } {
+        if std.os.target_os() != 1 { return }
+        if !(std.sys.Fs.exists("/Volumes/BotScratch/disk-saver") ?? false) { return }
+        assert volume_mount_point("/Volumes/BotScratch/disk-saver") == "/Volumes/BotScratch"
+        assert volume_mount_point("/Users") == "/"
+        assert volume_mount_point("/Volumes/BotScratch/disk-saver/does-not-exist-yet") == "/Volumes/BotScratch"
+    }
+}
+
 test "encryption plist parser and move catalog flags" {
     let encrypted = "<plist><dict><key>FileVault</key><false/><key>Encryption</key><true/></dict></plist>"
     assert encryption_from_diskutil_plist(encrypted) == .Some(true)

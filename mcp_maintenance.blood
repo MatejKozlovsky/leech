@@ -306,6 +306,20 @@ fn plan_has_permanent_delete(items: Vec<PlanItem>) -> bool {
     false
 }
 
+fn followup_snapshot_volume(items: Vec<PlanItem>) -> str needs { Volume, std.sys.Fs } {
+    for it in items {
+        if it.method == "delete" && it.path != "" {
+            let mount = volume_mount_point(it.path.clone())
+            if mount != "" { return mount }
+        }
+    }
+    if !items.is_empty() && items[0].path != "" {
+        let mount = volume_mount_point(items[0].path.clone())
+        if mount != "" { return mount }
+    }
+    "/"
+}
+
 pub fn tmutil_delete_one(date: str) -> Result<(), str> needs { std.sys.Process } {
     if std.os.target_os() != 1 { return .Err("local snapshots are macOS-only") }
     if date.contains("os.update") { return .Err("refusing non-TimeMachine snapshot") }
@@ -379,7 +393,8 @@ pub fn disk_status(
 ) -> Result<DiskStatus, str> needs { Volume, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
     let requested = disk_status_requested(path)
     let stat_target = disk_status_stat_target(read, requested.clone())?
-    let (mount_point, volume_label) = volume_mount_info(stat_target.clone())
+    let mount_point = volume_mount_point(stat_target.clone())
+    let (_, volume_label) = volume_mount_info(stat_target.clone())
     let space = space_of(stat_target.clone())
     let used = if space.total > space.free { space.total - space.free } else { 0 }
     let pct_raw = if space.total > 0 { (used.to_f64() / space.total.to_f64()) * 100.0 } else { 0.0 }
@@ -827,7 +842,8 @@ pub fn apply_cleanup(
     let followup: Option<SnapshotFollowup> = .None
     if permanent || plan_has_permanent_delete(stored.plan.items.clone()) {
         let prefixes = load_active_policy(launch).policy.protected_snapshot_prefixes
-        let snaps = tmutil_list_backend(tm, "/")
+        let snap_vol = followup_snapshot_volume(stored.plan.items.clone())
+        let snaps = tmutil_list_backend(tm, snap_vol)
         followup = .Some(build_snapshot_followup(snaps, prefixes, earliest_mtime, now, true))
     }
     return .Ok((ApplyCleanupResult { plan_id: plan_id.clone(), moved_bytes: moved, freed_bytes: freed, free_before, free_after, items: results, backup_bundle_paths: bundles, snapshot_followup: followup, earliest_modified_unix: earliest_mtime }, PlanStore { plans }))
