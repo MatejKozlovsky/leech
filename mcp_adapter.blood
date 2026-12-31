@@ -166,6 +166,12 @@ pub fn dispatch_tool(mut state: McpState, call: mcp.Tool.Call) -> mcp.Tool.Resul
         }
         return run_audit_git_worktrees(launch, args, now)
     }
+    if name == "disk_report" {
+        return match try call.decode<DiskReportArgs>() {
+            .Ok(args) => run_disk_report(mut state, args, now)
+            .Err(bad) => mcp.Tool.Result.error(bad.format())
+        }
+    }
     if name == "plan_move_archive" {
         return match try call.decode<PlanMoveArchiveArgs>() {
             .Ok(args) => run_plan_move_archive(mut state, args, now)
@@ -295,6 +301,16 @@ priv struct DeleteSnapshotArgs {
 priv struct AuditGitArgs {
     roots: Option<Vec<str>> = .None
     path: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DiskReportArgs {
+    path: str
+    threshold_gb: Option<u64> = .None
+    limit: Option<u64> = .None
+    mode: Option<str> = .None
+    refresh: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -701,6 +717,52 @@ fn run_explain_disk_usage(mut state: McpState, args: ExplainDiskArgs, now: u32) 
     }
 }
 
+fn run_disk_report(mut state: McpState, args: DiskReportArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
+    let launch = state.launch
+    let opts = scan_opts(launch, args.refresh ?? false, args.mode, false)
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, opts, now)
+    state.cache = cache
+    match res {
+        .Ok(acq) => {
+            let cache_key = acq.cache_key.clone()
+            let resolved_path = acq.resolved_path.clone()
+            let scanned_at = acq.scanned_at_unix
+            let from_cache = acq.from_cache
+            let scan_ms = acq.scan_ms
+            let scope = acq.scope
+            let mode_used = acq.diagnostics.mode_used.clone()
+            let (taken, cache2) = checkout_scan(move state.cache, move acq)
+            let entry = match taken {
+                .Ok(v) => v
+                .Err(problem) => {
+                    state.cache = cache2
+                    return mcp.Tool.Result.error(problem)
+                }
+            }
+            state.cache = cache2
+            let policy = load_active_policy(launch).policy
+            let report = assemble_disk_report(
+                mut entry.disk,
+                resolved_path.clone(),
+                scope,
+                scanned_at,
+                from_cache,
+                mode_used,
+                scan_ms,
+                args.threshold_gb ?? DISK_REPORT_DEFAULT_THRESHOLD_GB,
+                args.limit ?? DISK_REPORT_DEFAULT_LIMIT,
+                policy,
+                state.tm,
+                launch.state_dir,
+                now,
+            )
+            state.cache = checkin_scan(move state.cache, cache_key, resolved_path, move entry, launch, now)
+            tool_json_summary(report.clone(), summarize_disk_report(report))
+        }
+        .Err(problem) => mcp.Tool.Result.error(problem)
+    }
+}
+
 fn run_audit_git_worktrees(launch: McpLaunch, args: AuditGitArgs, now: u32) -> mcp.Tool.Result needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Env, std.os.Libc, std.tasks.Tasks, Folder, std.sys.Clock } {
     match audit_git_worktrees(launch, args.roots, args.path, now) {
         .Ok(report) => tool_json_summary(report.clone(), summarize_audit_git_worktrees(report)),
@@ -845,6 +907,12 @@ pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
             "Read-only audit of git repositories and worktrees under granted roots.",
             mcp.Schema.parse(r#"{"type":"object","properties":{"roots":{"type":"array","items":{"type":"string"}},"path":{"type":"string"}}}"#)?,
             "Audit git worktrees",
+        ),
+        tool_read(
+            "disk_report",
+            "Morning-check disk report: free space vs GiB threshold, top owners, changes since last report, df vs du, and policy-filtered cleanup proposals.",
+            mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"threshold_gb\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"refresh\":{\"type\":\"boolean\"}$mode_enum},\"required\":[\"path\"]}")?,
+            "Disk report",
         ),
     ]
     if launch.allow_delete {

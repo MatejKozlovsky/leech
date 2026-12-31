@@ -371,6 +371,7 @@ test "MCP catalog lists get_policy and explain_disk_usage as read-only" {
     assert text.contains("get_policy")
     assert text.contains("explain_disk_usage")
     assert text.contains("audit_git_worktrees")
+    assert text.contains("disk_report")
     assert !text.contains("plan_move_archive")
 }
 
@@ -379,7 +380,7 @@ fn ops_botscratch_available() -> bool needs { std.sys.Fs } {
 }
 
 fn ops_botscratch_root(tag: str) -> Result<str, str> needs { std.sys.Fs } {
-    let root = "/Volumes/BotScratch/disk-saver/.leech-test-tmp-$tag"
+    let root = "/Volumes/BotScratch/disk-saver/leech-test-tmp-$tag"
     std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => return .Err("cannot create test root") }
     .Ok(root)
 }
@@ -734,4 +735,203 @@ test "encryption plist parser and move catalog flags" {
     let text = lines.into_str_lossy()
     assert text.contains("plan_move_archive")
     assert text.contains("apply_move_archive")
+    assert text.contains("disk_report")
+}
+
+fn disk_report_launch(root: str, state_dir: str) -> McpLaunch needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Env } {
+    let read = ReadRoots.new()
+    let _ = ReadRoots.add(mut read, root)
+    McpLaunch {
+        read,
+        write: WriteRoots.new(),
+        state_dir: state_dir.clone(),
+        protect: [],
+        allow_delete: false,
+        allow_permanent_delete: false,
+        allow_snapshot_delete: false,
+    }
+}
+
+fn assemble_for_root(root: str, state_dir: str, threshold_gb: u64, now: u32, policy: Policy) -> DiskReport needs { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (d, scan_ms) = finish_scan_disk(root, now)
+    let scan_root = d.root.clone()
+    assemble_disk_report(
+        mut d,
+        scan_root,
+        0,
+        now,
+        false,
+        "full",
+        scan_ms,
+        threshold_gb,
+        10,
+        policy,
+        .Fake { snapshots: [], delete_fail: false },
+        state_dir,
+        now,
+    )
+}
+
+fn check_disk_report_threshold(root: str) -> Result<(), str> needs { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all("$root/child")?
+    std.sys.Fs.write("$root/child/a.bin", std.bytes.Bytes.zeroed(2048).into_vec())?
+    std.sys.Fs.make_dir_all(state_dir)?
+    let policy = default_policy()
+    let low = assemble_for_root(root, state_dir, 0, 1_900_000_700, policy)
+    if low.below_threshold { return .Err("threshold 0 should not be below") }
+    if low.threshold_gb != 0 { return .Err("threshold_gb 0") }
+    let high = assemble_for_root(root, state_dir, 1_000_000, 1_900_000_701, policy)
+    if !high.below_threshold { return .Err("huge threshold should be below") }
+    if high.threshold_gb != 1_000_000 { return .Err("threshold_gb huge") }
+    if high.threshold_bytes != gib_threshold_bytes(1_000_000) { return .Err("threshold_bytes") }
+    .Ok(())
+}
+
+test "disk_report below_threshold uses GiB and default 50" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert gib_threshold_bytes(50) == 50 * 1_073_741_824
+        assert DISK_REPORT_DEFAULT_THRESHOLD_GB == 50
+        assert !free_below_threshold(50 * 1_073_741_824, 50)
+        assert free_below_threshold(50 * 1_073_741_824 - 1, 50)
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("disk-report-thresh") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_disk_report_threshold(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-disk-report-thresh")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_disk_report_threshold(dir.path())? is .Ok(_)
+        }
+    }
+}
+
+fn check_disk_report_owners(root: str) -> Result<(), str> needs { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/alpha")?
+    std.sys.Fs.make_dir_all("$root/beta")?
+    std.sys.Fs.write("$root/alpha/big.bin", std.bytes.Bytes.zeroed(8000).into_vec())?
+    std.sys.Fs.write("$root/beta/small.bin", std.bytes.Bytes.zeroed(2000).into_vec())?
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let report = assemble_for_root(root, state_dir, 50, 1_900_000_710, default_policy())
+    if report.top_space_users.len() < 2 { return .Err("need two top users") }
+    if report.top_space_users[0].owner == "" { return .Err("owner empty") }
+    if report.top_space_users[0].name == "" { return .Err("name empty") }
+    if report.by_owner.len() < 1 { return .Err("by_owner empty") }
+    let saw_alpha = false
+    for u in report.top_space_users {
+        if u.name == "alpha" {
+            saw_alpha = true
+            if u.owner == "" { return .Err("alpha owner empty") }
+        }
+    }
+    if !saw_alpha { return .Err("missing alpha") }
+    if report.threshold_gb != 50 { return .Err("default threshold") }
+    .Ok(())
+}
+
+test "disk_report top users include owners and by_owner" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("disk-report-owners") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_disk_report_owners(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-disk-report-owners")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_disk_report_owners(dir.path())? is .Ok(_)
+        }
+    }
+}
+
+fn check_disk_report_changes(root: str) -> Result<(), str> needs { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/alpha")?
+    std.sys.Fs.write("$root/alpha/a.bin", std.bytes.Bytes.zeroed(4000).into_vec())?
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let first = assemble_for_root(root, state_dir, 50, 1_900_000_720, default_policy())
+    if first.changes_since_last_report.has_previous { return .Err("first report should have no previous") }
+    std.sys.Fs.write("$root/alpha/b.bin", std.bytes.Bytes.zeroed(6000).into_vec())?
+    let second = assemble_for_root(root, state_dir, 50, 1_900_000_721, default_policy())
+    if !second.changes_since_last_report.has_previous { return .Err("second report missing previous") }
+    if second.changes_since_last_report.previous_scanned_at_unix != .Some(1_900_000_720) { return .Err("previous timestamp") }
+    if second.changes_since_last_report.total_delta_bytes <= 0 { return .Err("delta not positive") }
+    if second.changes_since_last_report.owner_deltas.len() < 1 { return .Err("missing owner_deltas") }
+    .Ok(())
+}
+
+test "disk_report changes_since_last_report after a second call" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("disk-report-delta") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_disk_report_changes(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-disk-report-delta")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_disk_report_changes(dir.path())? is .Ok(_)
+        }
+    }
+}
+
+fn check_disk_report_policy(root: str) -> Result<(), str> needs { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/mine/node_modules/pkg")?
+    std.sys.Fs.write("$root/mine/package.json", std.bytes.of_str("{}"))?
+    std.sys.Fs.write("$root/mine/node_modules/pkg/y.bin", std.bytes.Bytes.zeroed(200_000).into_vec())?
+    std.sys.Fs.make_dir_all("$root/keep-bot/node_modules/pkg")?
+    std.sys.Fs.write("$root/keep-bot/package.json", std.bytes.of_str("{}"))?
+    std.sys.Fs.write("$root/keep-bot/node_modules/pkg/x.bin", std.bytes.Bytes.zeroed(200_000).into_vec())?
+    let state_dir = "$root/state"
+    std.sys.Fs.make_dir_all(state_dir)?
+    let (probe, _) = finish_scan_disk(root, 1_900_000_730)
+    let scan_root = probe.root.clone()
+    let policy_json = "{\"protected_paths\":[\"$scan_root/keep-bot\"],\"other_bots\":[{\"name\":\"keep-bot\",\"path_prefix\":\"$scan_root/keep-bot\"}]}"
+    std.sys.Fs.write("$state_dir/policy.json", std.bytes.of_str(policy_json))?
+    let launch = disk_report_launch(root, state_dir)
+    let loaded = load_active_policy(launch)
+    let report = assemble_for_root(root, state_dir, 50, 1_900_000_731, loaded.policy)
+    for c in report.proposed_cleanups {
+        if c.path.contains("keep-bot") { return .Err("protected cleanup proposed") }
+        if c.owner == "" { return .Err("cleanup owner empty") }
+    }
+    let skipped_bot = false
+    for s in report.policy_skipped_items {
+        if s.path.contains("keep-bot") { skipped_bot = true }
+    }
+    if !skipped_bot { return .Err("keep-bot not policy-skipped") }
+    if report.policy_skipped_count < 1 { return .Err("policy_skipped_count") }
+    let proposed_mine = false
+    for c in report.proposed_cleanups {
+        if c.path.contains("mine") { proposed_mine = true }
+    }
+    if !proposed_mine { return .Err("mine cleanup missing") }
+    let summary = summarize_disk_report(report)
+    if !summary.contains("GiB") { return .Err("summary missing GiB") }
+    .Ok(())
+}
+
+test "disk_report proposed_cleanups skip policy-protected paths" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        if ops_botscratch_available() {
+            let root = match ops_botscratch_root("disk-report-policy") {
+                .Ok(v) => v
+                .Err(_) => { assert false; return }
+            }
+            defer ops_cleanup_botscratch(root.clone())
+            assert check_disk_report_policy(root)? is .Ok(_)
+        } else {
+            let dir = std.r#test.TempDir.with_prefix("leech-disk-report-policy")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            assert check_disk_report_policy(dir.path())? is .Ok(_)
+        }
+    }
 }
