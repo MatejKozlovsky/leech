@@ -241,17 +241,28 @@ pub struct ReclaimEstimate {
     pub scanned_at_unix: u32
     pub from_cache: bool
     pub rows: Vec<ReclaimRow>
+    pub policy_skipped: Vec<PolicySkip> = []
 }
 
-pub fn reclaim_estimate(mut disk: Disk, acquired: AcquiredScan, tm: TmutilBackend, limit: u64) -> ReclaimEstimate needs { std.sys.Process } {
+pub fn reclaim_estimate(mut disk: Disk, acquired: AcquiredScan, tm: TmutilBackend, limit: u64) -> ReclaimEstimate needs { std.sys.Process, std.sys.Env } {
+    reclaim_estimate_with_policy(mut disk, acquired, tm, limit, default_policy())
+}
+
+pub fn reclaim_estimate_with_policy(mut disk: Disk, acquired: AcquiredScan, tm: TmutilBackend, limit: u64, policy: Policy) -> ReclaimEstimate needs { std.sys.Process, std.sys.Env } {
     let f = Filters { size: 0, age: 0, categories: 0, query: "", trees: false }
     let cleanup = cleanup_candidates(mut disk, f, false)
-    let rows = reclaim_rows(cleanup, tm, acquired.resolved_path, limit)
+    let (filtered, cleanup_skipped) = filter_cleanup_by_policy(cleanup, policy)
+    let rows = reclaim_rows(filtered, tm, acquired.resolved_path, limit)
+    let (kept, reclaim_skipped) = filter_reclaim_by_policy(rows, policy)
+    let skipped: Vec<PolicySkip> = []
+    for s in cleanup_skipped { skipped.push(s.clone()) }
+    for s in reclaim_skipped { skipped.push(s.clone()) }
     ReclaimEstimate {
         path: acquired.resolved_path.clone(),
         scanned_at_unix: acquired.scanned_at_unix,
         from_cache: acquired.from_cache,
-        rows,
+        rows: kept,
+        policy_skipped: skipped,
     }
 }
 
@@ -364,6 +375,10 @@ pub fn plan_cleanup(
     let rejected: Vec<str> = []
     for raw in items {
         if raw.starts_with("com.apple.") {
+            if snapshot_is_protected(raw, load_active_policy(launch).policy.protected_snapshot_prefixes) {
+                rejected.push("$raw: protected snapshot prefix")
+                continue
+            }
             if classify_snapshot_id(raw) != .TimeMachine { rejected.push("$raw: snapshot class not deletable"); continue }
             if !launch.allow_snapshot_delete { rejected.push("$raw: --allow-snapshot-delete required"); continue }
             accepted.push(PlanItem { path: raw.clone(), bytes: 0, modified_unix: now, method: "snapshot", snapshot_date: .Some(snapshot_date_from_id(raw)) })
@@ -371,6 +386,7 @@ pub fn plan_cleanup(
         }
         if !launch.write.allows(raw) { rejected.push("$raw: outside write roots"); continue }
         if path_protected(raw, launch.protect) { rejected.push("$raw: protected path"); continue }
+        if policy_block_reason(raw, load_active_policy(launch).policy) is .Some(why) { rejected.push("$raw: $why"); continue }
         if !(std.sys.Fs.exists(raw) ?? false) { rejected.push("$raw: missing"); continue }
         if git_dirty(raw) { rejected.push("$raw: git worktree has local changes"); continue }
         let (meta, cache_next) = plan_item_meta(move cache_work, raw.clone(), now, launch)
@@ -568,6 +584,14 @@ pub fn apply_cleanup(
             results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: "snapshot deletes use delete_local_snapshot", bytes: 0 })
             continue
         }
+        if policy_block_reason(it.path, load_active_policy(launch).policy) is .Some(why) {
+            results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: why, bytes: it.bytes })
+            match append_audit(launch.state_dir, now, it.path.clone(), it.bytes, 0, false) catch { std.sys.IoError { .. } => .Err("audit io") } {
+                .Ok(()) => {}
+                .Err(_) => {}
+            }
+            continue
+        }
         if !item_unchanged(it, now) {
             results.push(ApplyItemResult { path: it.path.clone(), ok: false, message: "changed since plan", bytes: it.bytes })
             match append_audit(launch.state_dir, now, it.path.clone(), it.bytes, 0, false) catch { std.sys.IoError { .. } => .Err("audit io") } {
@@ -631,10 +655,13 @@ pub fn delete_local_snapshot(
     confirm: str,
     now: u32,
     tm: TmutilBackend,
-) -> Result<(DeleteSnapshotResult, PlanStore), str> needs { Volume, std.sys.Fs, std.sys.Process } {
+) -> Result<(DeleteSnapshotResult, PlanStore), str> needs { Volume, std.sys.Fs, std.sys.Process, std.sys.Env } {
     if !launch.allow_snapshot_delete { return .Err("snapshot delete not enabled; start with --allow-snapshot-delete") }
     if !launch.allow_delete { return .Err("delete tools are disabled; start with --allow-delete") }
-    if date.contains("os.update") { return .Err("refusing os.update snapshot") }
+    let prefixes = load_active_policy(launch).policy.protected_snapshot_prefixes
+    if date.contains("os.update") || snapshot_is_protected(date, prefixes.clone()) {
+        return .Err("refusing protected snapshot")
+    }
     let idx = find_plan(store, plan_id) ?? return .Err("unknown plan_id")
     let stored = store.plans[idx].clone()
     if now > stored.plan.expires_at_unix { return .Err(PLAN_EXPIRED_MSG) }
@@ -646,6 +673,7 @@ pub fn delete_local_snapshot(
         if it.path.contains(date) && snapshot_item is .None { snapshot_item = .Some(it.clone()) }
     }
     let item = snapshot_item ?? return .Err("plan does not include snapshot date $date")
+    if snapshot_is_protected(item.path, prefixes) { return .Err("refusing protected snapshot") }
     if classify_snapshot_id(item.path) != .TimeMachine { return .Err("only com.apple.TimeMachine.* snapshots are deletable") }
     let listed = tmutil_list_backend(tm, "/")
     let found_in_tmutil = false
@@ -729,7 +757,14 @@ pub fn summarize_scan(report: DiskScanSummary, envelope: ScanEnvelope) -> str {
 }
 
 pub fn summarize_changes(report: ChangesReport) -> str {
-    "Change since ${report.baseline_scanned_at_unix}: ${size_text(report.total_delta.unsigned_abs())} delta across ${report.folders.len()} folders"
+    let summary = "Change since ${report.baseline_scanned_at_unix}: ${size_text(report.total_delta.unsigned_abs())} delta across ${report.folders.len()} folders"
+    let show = std.num.min(report.owner_deltas.len(), 3)
+    for i in 0..show {
+        let d = report.owner_deltas[i]
+        let sign = if d.delta_bytes < 0 { "-" } else { "+" }
+        summary.push(", ${d.owner} $sign${size_text(d.delta_bytes.unsigned_abs())}")
+    }
+    summary
 }
 
 pub fn summarize_plan(plan: PlanCleanupResult) -> str {

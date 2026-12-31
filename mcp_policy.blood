@@ -1,0 +1,452 @@
+/// MCP cleanup policy: protected paths, user decisions, other bots, and owner rules.
+namespace leech
+
+@derive(std.Json)
+pub struct UserDecision {
+    pub id: str = ""
+    pub path_prefix: str = ""
+    pub file_ext: str = ""
+    pub pattern: str = ""
+    pub action: str = "keep"
+    pub reason: str = ""
+}
+
+@derive(std.Json)
+pub struct OtherBot {
+    pub name: str = ""
+    pub path_prefix: str = ""
+}
+
+@derive(std.Json)
+pub struct OwnerRule {
+    pub pattern_type: str = "prefix"
+    pub path: str = ""
+    pub owner: str = ""
+}
+
+@derive(std.Json)
+pub struct Policy {
+    pub protected_paths: Vec<str> = []
+    pub excluded_scan_paths: Vec<str> = []
+    pub protected_snapshot_prefixes: Vec<str> = []
+    pub user_decisions: Vec<UserDecision> = []
+    pub other_bots: Vec<OtherBot> = []
+    pub owner_rules: Vec<OwnerRule> = []
+}
+
+@derive(std.Json)
+pub struct LoadedPolicy {
+    pub found_custom_file: bool
+    pub path: str
+    pub policy: Policy
+}
+
+@derive(std.Json)
+pub struct PolicySkip {
+    pub path: str
+    pub reason: str
+    pub kind: str
+}
+
+@derive(std.Json)
+pub struct OwnerTotal {
+    pub owner: str
+    pub total_bytes: u64
+    pub entry_count: u64
+}
+
+@derive(std.Json)
+pub struct OwnerDelta {
+    pub owner: str
+    pub delta_bytes: i64
+    pub before_bytes: u64
+    pub after_bytes: u64
+}
+
+pub fn default_protected_user_paths() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home == "" {
+        return ["~/Library/Containers", "~/Library/Group Containers", "~/Library/Developer/CoreSimulator"]
+    }
+    [
+        std.path.join(home, "Library/Containers"),
+        std.path.join(home, "Library/Group Containers"),
+        std.path.join(home, "Library/Developer/CoreSimulator"),
+    ]
+}
+
+pub fn default_owner_rules() -> Vec<OwnerRule> {
+    [
+        OwnerRule { pattern_type: "child_of", path: "/Volumes/BotScratch", owner: "" },
+        OwnerRule { pattern_type: "child_of", path: "~/Documents/GitHub", owner: "" },
+        OwnerRule { pattern_type: "prefix", path: "~/OrbStack", owner: "OrbStack" },
+        OwnerRule { pattern_type: "prefix", path: "~/.orbstack", owner: "OrbStack" },
+        OwnerRule { pattern_type: "contains", path: "OrbStack", owner: "OrbStack" },
+        OwnerRule { pattern_type: "contains", path: ".orbstack", owner: "OrbStack" },
+        OwnerRule { pattern_type: "contains", path: "Docker", owner: "Docker" },
+        OwnerRule { pattern_type: "contains", path: ".docker", owner: "Docker" },
+        OwnerRule { pattern_type: "contains", path: "docker", owner: "Docker" },
+    ]
+}
+
+pub fn default_policy() -> Policy needs { std.sys.Env } {
+    let paths = default_protected_user_paths()
+    Policy {
+        protected_paths: paths.clone(),
+        excluded_scan_paths: paths,
+        protected_snapshot_prefixes: ["com.apple.os.update"],
+        user_decisions: [],
+        other_bots: [],
+        owner_rules: default_owner_rules(),
+    }
+}
+
+pub fn expand_policy_path(path: str) -> str needs { std.sys.Env } {
+    if path == "~" { return std.sys.Env.var("HOME") ?? path.clone() }
+    if path.starts_with("~/") {
+        let home = std.sys.Env.var("HOME") ?? ""
+        if home == "" { return path.clone() }
+        return std.path.join(home, path[2..path.len()].clone())
+    }
+    path.clone()
+}
+
+fn merge_unique(base: Vec<str>, extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in base {
+        if p != "" && !out.contains(p.clone()) { out.push(p.clone()) }
+    }
+    for p in extra {
+        if p != "" && !out.contains(p.clone()) { out.push(p.clone()) }
+    }
+    out
+}
+
+fn merge_snapshot_prefixes(file_prefixes: Vec<str>) -> Vec<str> {
+    merge_unique(["com.apple.os.update"], file_prefixes)
+}
+
+pub fn merge_policy_with_defaults(file: Policy) -> Policy needs { std.sys.Env } {
+    let defaults = default_policy()
+    let owners: Vec<OwnerRule> = []
+    for r in file.owner_rules { owners.push(r.clone()) }
+    for r in defaults.owner_rules { owners.push(r.clone()) }
+    Policy {
+        protected_paths: merge_unique(defaults.protected_paths, file.protected_paths),
+        excluded_scan_paths: merge_unique(defaults.excluded_scan_paths, file.excluded_scan_paths),
+        protected_snapshot_prefixes: merge_snapshot_prefixes(file.protected_snapshot_prefixes),
+        user_decisions: file.user_decisions.clone(),
+        other_bots: file.other_bots.clone(),
+        owner_rules: owners,
+    }
+}
+
+pub fn policy_file_path(launch: McpLaunch) -> str {
+    if launch.policy_file is .Some(p) && p != "" { return p.clone() }
+    if launch.state_dir == "" { return "" }
+    "${launch.state_dir}/policy.json"
+}
+
+pub fn load_active_policy(launch: McpLaunch) -> LoadedPolicy needs { std.sys.Fs, std.sys.Env } {
+    let path = policy_file_path(launch)
+    if path != "" && (std.sys.Fs.exists(path) ?? false) {
+        let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return LoadedPolicy { found_custom_file: false, path: "", policy: default_policy() } }
+        match try std.json.decode<Policy>(std.text.from_utf8_lossy(raw)) {
+            .Ok(file) => return LoadedPolicy { found_custom_file: true, path: path.clone(), policy: merge_policy_with_defaults(file) }
+            .Err(_) => {}
+        }
+    }
+    LoadedPolicy { found_custom_file: false, path: "", policy: default_policy() }
+}
+
+pub fn path_under_prefix(path: str, prefix: str) -> bool needs { std.sys.Env } {
+    let p = strip_slash(path)
+    let r = strip_slash(expand_policy_path(prefix))
+    if r == "" { return false }
+    p == r || under_root(p, r)
+}
+
+pub fn path_is_excluded(path: str, excluded: Vec<str>) -> bool needs { std.sys.Env } {
+    for prefix in excluded {
+        if path_under_prefix(path, prefix) { return true }
+    }
+    false
+}
+
+pub fn expanded_excluded_paths(policy: Policy) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for p in policy.excluded_scan_paths {
+        let e = expand_policy_path(p)
+        if e != "" { out.push(e) }
+    }
+    out
+}
+
+fn path_ext_matches(path: str, ext: str) -> bool {
+    if ext == "" { return true }
+    let want = if ext.starts_with(".") { ext.clone() } else { ".$ext" }
+    let lower = std.text.ascii_lower_str(path)
+    let needle = std.text.ascii_lower_str(want)
+    lower.ends_with(needle)
+}
+
+fn path_pattern_matches(path: str, pattern: str) -> bool {
+    if pattern == "" { return true }
+    if pattern.starts_with("*.") {
+        return path_ext_matches(path, pattern[1..pattern.len()].clone())
+    }
+    if pattern.starts_with("*") && pattern.ends_with("*") && pattern.len() > 2 {
+        let mid = pattern[1..pattern.len() - 1].clone()
+        return path.contains(mid)
+    }
+    path.contains(pattern) || path.ends_with(pattern)
+}
+
+pub fn user_decision_matches(dec: UserDecision, path: str) -> bool needs { std.sys.Env } {
+    if dec.path_prefix != "" && !path_under_prefix(path, dec.path_prefix) { return false }
+    if !path_ext_matches(path, dec.file_ext) { return false }
+    path_pattern_matches(path, dec.pattern)
+}
+
+pub fn snapshot_is_protected(id: str, prefixes: Vec<str>) -> bool {
+    let always = merge_snapshot_prefixes(prefixes)
+    for p in always {
+        if p != "" && (id.starts_with(p) || id.contains(p)) { return true }
+    }
+    false
+}
+
+pub fn policy_block_reason(path: str, policy: Policy) -> Option<str> needs { std.sys.Env } {
+    if snapshot_is_protected(path, policy.protected_snapshot_prefixes) && path.starts_with("com.apple.") {
+        return .Some("protected snapshot prefix")
+    }
+    for prefix in policy.protected_paths {
+        if path_under_prefix(path, prefix) { return .Some("protected path") }
+    }
+    for bot in policy.other_bots {
+        if path_under_prefix(path, bot.path_prefix) {
+            let name = if bot.name == "" { "other bot" } else { bot.name.clone() }
+            return .Some("other bot folder: $name")
+        }
+    }
+    for dec in policy.user_decisions {
+        if user_decision_matches(dec, path) {
+            let act = if dec.action == "" { "keep" } else { dec.action.clone() }
+            let why = if dec.reason == "" { "user decision: $act" } else { dec.reason.clone() }
+            return .Some(why)
+        }
+    }
+    .None
+}
+
+fn child_name_after(path: str, parent: str) -> str {
+    let p = strip_slash(path)
+    let r = strip_slash(parent)
+    if p == r { return "" }
+    if !under_root(p, r) { return "" }
+    let rest = if r == "/" { p[1..p.len()].clone() } else { p[r.len() + 1..p.len()].clone() }
+    let parts = rest.split("/")
+    if parts.is_empty() { "" } else { parts[0].clone() }
+}
+
+fn users_orbstack_owner(path: str) -> Option<str> {
+    let parts = path.split("/")
+    // /Users/<name>/OrbStack or /Users/<name>/.orbstack
+    if parts.len() >= 4 && parts[1] == "Users" {
+        if parts[3] == "OrbStack" || parts[3] == ".orbstack" { return .Some("OrbStack") }
+    }
+    .None
+}
+
+pub fn attribute_owner(path: str, policy: Policy) -> str needs { std.sys.Env } {
+    if users_orbstack_owner(path) is .Some(o) { return o }
+    for rule in policy.owner_rules {
+        if rule.pattern_type == "contains" && rule.owner == "" { continue }
+        let expanded = expand_policy_path(rule.path)
+        if rule.pattern_type == "prefix" {
+            if path_under_prefix(path, rule.path) && rule.owner != "" { return rule.owner.clone() }
+        } else if rule.pattern_type == "contains" {
+            if rule.path != "" && path.contains(rule.path) && rule.owner != "" { return rule.owner.clone() }
+            if expanded != rule.path && expanded != "" && path.contains(expanded) && rule.owner != "" { return rule.owner.clone() }
+        } else if rule.pattern_type == "child_of" {
+            let child = child_name_after(path, expanded)
+            if child != "" {
+                if rule.owner != "" { return rule.owner.clone() }
+                return child
+            }
+        }
+    }
+    fallback_owner(path)
+}
+
+fn fallback_owner(path: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let p = strip_slash(path)
+    if home != "" && under_root(p, home) {
+        let child = child_name_after(p, home)
+        if child != "" { return child }
+    }
+    let parts = p.split("/")
+    if parts.len() >= 2 && parts[1] != "" { return parts[1].clone() }
+    "unknown"
+}
+
+pub fn annotate_entry_owners(rows: Vec<EntryRow>, policy: Policy) -> Vec<EntryRow> needs { std.sys.Env } {
+    let out: Vec<EntryRow> = []
+    for r in rows {
+        out.push(EntryRow {
+            path: r.path.clone(),
+            bytes: r.bytes,
+            size: r.size.clone(),
+            modified_unix: r.modified_unix,
+            directory: r.directory,
+            owner: attribute_owner(r.path, policy),
+        })
+    }
+    out
+}
+
+pub fn summarize_by_owner(rows: Vec<EntryRow>) -> Vec<OwnerTotal> {
+    let owners: Vec<str> = []
+    let bytes: Vec<u64> = []
+    let counts: Vec<u64> = []
+    for r in rows {
+        let name = if r.owner == "" { "unknown" } else { r.owner.clone() }
+        let found: Option<u64> = .None
+        for i in 0..owners.len() {
+            if owners[i] == name { found = .Some(i) }
+        }
+        if found is .Some(ix) {
+            bytes[ix] = bytes[ix] + r.bytes
+            counts[ix] = counts[ix] + 1
+        } else {
+            owners.push(name)
+            bytes.push(r.bytes)
+            counts.push(1)
+        }
+    }
+    let out: Vec<OwnerTotal> = []
+    for i in 0..owners.len() {
+        out.push(OwnerTotal { owner: owners[i].clone(), total_bytes: bytes[i], entry_count: counts[i] })
+    }
+    out.sort_by { (a: OwnerTotal, b: OwnerTotal) -> Ordering => b.total_bytes.cmp(a.total_bytes) }
+    out
+}
+
+fn folder_owner_bytes(folders: Vec<SnapshotFolder>, root: str, policy: Policy) -> Vec<(str, u64)> needs { std.sys.Env } {
+    let owners: Vec<str> = []
+    let bytes: Vec<u64> = []
+    let root_s = strip_slash(root)
+    for f in folders {
+        let parent = parent_dir(f.path)
+        if strip_slash(parent) != root_s && strip_slash(f.path) != root_s { continue }
+        if strip_slash(f.path) == root_s { continue }
+        let owner = attribute_owner(f.path, policy)
+        let found: Option<u64> = .None
+        for i in 0..owners.len() {
+            if owners[i] == owner { found = .Some(i) }
+        }
+        if found is .Some(ix) {
+            bytes[ix] = bytes[ix] + f.bytes
+        } else {
+            owners.push(owner)
+            bytes.push(f.bytes)
+        }
+    }
+    let out: Vec<(str, u64)> = []
+    for i in 0..owners.len() { out.push((owners[i].clone(), bytes[i])) }
+    out
+}
+
+fn owner_bytes_of(rows: Vec<(str, u64)>, owner: str) -> u64 {
+    for (name, n) in rows { if name == owner { return n } }
+    0
+}
+
+pub fn owner_deltas_from_snapshots(baseline: SnapshotRecord, after: SnapshotRecord, policy: Policy) -> Vec<OwnerDelta> needs { std.sys.Env } {
+    let before = folder_owner_bytes(baseline.folders, after.root, policy)
+    let now = folder_owner_bytes(after.folders, after.root, policy)
+    let names: Vec<str> = []
+    for (name, _) in before { if !names.contains(name.clone()) { names.push(name.clone()) } }
+    for (name, _) in now { if !names.contains(name.clone()) { names.push(name.clone()) } }
+    let out: Vec<OwnerDelta> = []
+    for name in names {
+        let b = owner_bytes_of(before, name.clone())
+        let a = owner_bytes_of(now, name.clone())
+        if a == b { continue }
+        out.push(OwnerDelta {
+            owner: name.clone(),
+            delta_bytes: a.to_i64() - b.to_i64(),
+            before_bytes: b,
+            after_bytes: a,
+        })
+    }
+    out.sort_by { (a: OwnerDelta, b: OwnerDelta) -> Ordering => b.delta_bytes.unsigned_abs().cmp(a.delta_bytes.unsigned_abs()) }
+    out
+}
+
+pub fn filter_cleanup_by_policy(rows: Vec<CleanupRow>, policy: Policy) -> (Vec<CleanupRow>, Vec<PolicySkip>) needs { std.sys.Env } {
+    let kept: Vec<CleanupRow> = []
+    let skipped: Vec<PolicySkip> = []
+    for c in rows {
+        if policy_block_reason(c.path, policy) is .Some(why) {
+            skipped.push(PolicySkip { path: c.path.clone(), reason: why.clone(), kind: "cleanup" })
+            kept.push(CleanupRow {
+                path: c.path.clone(),
+                bytes: c.bytes,
+                size: c.size.clone(),
+                category: c.category.clone(),
+                reason: why.clone(),
+                age_days: c.age_days,
+                matched: false,
+                removable: false,
+                inspect_only: true,
+                worktree: c.worktree,
+            })
+        } else {
+            kept.push(c.clone())
+        }
+    }
+    (kept, skipped)
+}
+
+pub fn filter_reclaim_by_policy(rows: Vec<ReclaimRow>, policy: Policy) -> (Vec<ReclaimRow>, Vec<PolicySkip>) needs { std.sys.Env } {
+    let kept: Vec<ReclaimRow> = []
+    let skipped: Vec<PolicySkip> = []
+    for r in rows {
+        if r.category == "local_snapshot" {
+            if snapshot_is_protected(r.path, policy.protected_snapshot_prefixes) {
+                skipped.push(PolicySkip { path: r.path.clone(), reason: "protected snapshot prefix", kind: "snapshot" })
+                kept.push(ReclaimRow {
+                    id: r.id.clone(),
+                    path: r.path.clone(),
+                    bytes: r.bytes,
+                    category: r.category.clone(),
+                    reason: "protected snapshot prefix; never deleted by Leech MCP",
+                    risk: "dangerous",
+                    age_days: r.age_days,
+                    inspect_only: true,
+                })
+                continue
+            }
+            kept.push(r.clone())
+            continue
+        }
+        if policy_block_reason(r.path, policy) is .Some(why) {
+            skipped.push(PolicySkip { path: r.path.clone(), reason: why.clone(), kind: "reclaim" })
+            kept.push(ReclaimRow {
+                id: r.id.clone(),
+                path: r.path.clone(),
+                bytes: r.bytes,
+                category: r.category.clone(),
+                reason: why,
+                risk: "review",
+                age_days: r.age_days,
+                inspect_only: true,
+            })
+        } else {
+            kept.push(r.clone())
+        }
+    }
+    (kept, skipped)
+}

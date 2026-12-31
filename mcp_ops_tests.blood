@@ -1,0 +1,373 @@
+/// Tests for MCP policy, owner attribution, and df-vs-du explanation.
+namespace leech
+
+test "default policy protects os.update snapshots and macOS private folders" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let p = default_policy()
+        assert snapshot_is_protected("com.apple.os.update-ABC", p.protected_snapshot_prefixes)
+        assert snapshot_is_protected("com.apple.os.update-XYZ", [])
+        let joined = ""
+        for path in p.protected_paths { joined.push("$path\n") }
+        for path in p.excluded_scan_paths { joined.push("$path\n") }
+        assert joined.contains("Library/Containers")
+        assert joined.contains("Library/Group Containers")
+        assert joined.contains("CoreSimulator")
+        assert p.protected_snapshot_prefixes.contains("com.apple.os.update")
+    }
+}
+
+test "policy file loads MKV keep decision and example schema" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let dir = std.r#test.TempDir.with_prefix("leech-policy")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let raw = std.sys.Fs.read("docs/policy.example.json")?
+        std.sys.Fs.write("$state_dir/policy.json", raw)?
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write: WriteRoots.new(),
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: false,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let loaded = load_active_policy(launch)
+        assert loaded.found_custom_file
+        assert loaded.policy.user_decisions.len() >= 1
+        assert loaded.policy.other_bots.len() >= 1
+        let mkv = "${expand_policy_path("~/Downloads")}/movie.mkv"
+        let why = policy_block_reason(mkv, loaded.policy)
+        match why {
+            .Some(reason) => assert reason.contains("MKV") || reason.contains("keep")
+            .None => assert false
+        }
+        let other = policy_block_reason("/Volumes/BotScratch/example-bot/cache", loaded.policy)
+        match other {
+            .Some(reason) => assert reason.contains("example-bot") || reason.contains("other bot")
+            .None => assert false
+        }
+    }
+}
+
+test "get_policy reports built-in defaults when no file exists" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let dir = std.r#test.TempDir.with_prefix("leech-policy-default")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write: WriteRoots.new(),
+            state_dir,
+            protect: [],
+            allow_delete: false,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let loaded = load_active_policy(launch)
+        assert !loaded.found_custom_file
+        assert snapshot_is_protected("com.apple.os.update-1", loaded.policy.protected_snapshot_prefixes)
+    }
+}
+
+test "owner attribution covers BotScratch, GitHub, OrbStack, Docker, and custom rules" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let mut_policy = default_policy()
+        mut_policy.owner_rules.push(OwnerRule { pattern_type: "prefix", path: "/tmp/custom-owner-root", owner: "CustomOwner" })
+        // File rules are normally prepended; test attribute_owner against a policy whose rules start with the custom prefix.
+        let rules: Vec<OwnerRule> = [OwnerRule { pattern_type: "prefix", path: "/tmp/custom-owner-root", owner: "CustomOwner" }]
+        for r in default_owner_rules() { rules.push(r.clone()) }
+        let policy = Policy {
+            protected_paths: mut_policy.protected_paths,
+            excluded_scan_paths: mut_policy.excluded_scan_paths,
+            protected_snapshot_prefixes: mut_policy.protected_snapshot_prefixes,
+            user_decisions: [],
+            other_bots: [],
+            owner_rules: rules,
+        }
+        assert attribute_owner("/Volumes/BotScratch/game-master/cache", policy) == "game-master"
+        let home = std.sys.Env.var("HOME") ?? "/Users/example"
+        assert attribute_owner("$home/Documents/GitHub/leech/src", policy) == "leech"
+        assert attribute_owner("$home/OrbStack/data", policy) == "OrbStack"
+        assert attribute_owner("$home/.orbstack/foo", policy) == "OrbStack"
+        assert attribute_owner("/Users/pat/OrbStack/vm", policy) == "OrbStack"
+        assert attribute_owner("$home/.docker/desktop", policy) == "Docker"
+        assert attribute_owner("/tmp/custom-owner-root/item", policy) == "CustomOwner"
+    }
+}
+
+test "largest_entries by_owner aggregates attributed rows" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let policy = default_policy()
+        let rows: Vec<EntryRow> = [
+            EntryRow { path: "/Volumes/BotScratch/game-master/a", bytes: 100, size: "100 B", modified_unix: 1, directory: true, owner: "" },
+            EntryRow { path: "/Volumes/BotScratch/game-master/b", bytes: 50, size: "50 B", modified_unix: 1, directory: true, owner: "" },
+            EntryRow { path: "/Volumes/BotScratch/other-bot/c", bytes: 20, size: "20 B", modified_unix: 1, directory: true, owner: "" },
+        ]
+        let owned = annotate_entry_owners(rows, policy)
+        assert owned[0].owner == "game-master"
+        let summary = summarize_by_owner(owned)
+        let gm: Option<OwnerTotal> = .None
+        for s in summary { if s.owner == "game-master" { gm = .Some(s.clone()) } }
+        let row = gm ?? { assert false; return }
+        assert row.total_bytes == 150
+        assert row.entry_count == 2
+    }
+}
+
+test "changes_since owner deltas rank by absolute growth" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder } {
+        let policy = default_policy()
+        let root = "/Volumes/BotScratch"
+        let before = SnapshotRecord {
+            root: root.clone(),
+            scanned_at_unix: 1,
+            scan_ms: 1,
+            total_bytes: 100,
+            bloat_bytes: 0,
+            cleanup_estimate_bytes: 0,
+            trash_estimate_bytes: 0,
+            folders: [
+                SnapshotFolder { path: "/Volumes/BotScratch/game-master", bytes: 10 },
+                SnapshotFolder { path: "/Volumes/BotScratch/other-bot", bytes: 40 },
+            ],
+            cleanup_categories: [],
+        }
+        let after = SnapshotRecord {
+            root: root.clone(),
+            scanned_at_unix: 2,
+            scan_ms: 1,
+            total_bytes: 200,
+            bloat_bytes: 0,
+            cleanup_estimate_bytes: 0,
+            trash_estimate_bytes: 0,
+            folders: [
+                SnapshotFolder { path: "/Volumes/BotScratch/game-master", bytes: 80 },
+                SnapshotFolder { path: "/Volumes/BotScratch/other-bot", bytes: 30 },
+            ],
+            cleanup_categories: [],
+        }
+        let deltas = owner_deltas_from_snapshots(before, after, policy)
+        assert deltas.len() >= 2
+        assert deltas[0].owner == "game-master"
+        assert deltas[0].delta_bytes == 70
+        let summary = summarize_changes(ChangesReport {
+            path: root,
+            scanned_at_unix: 2,
+            from_cache: false,
+            baseline_scanned_at_unix: 1,
+            baseline_file: "",
+            total_bytes_before: 100,
+            total_bytes_after: 200,
+            total_delta: 100,
+            folders: [],
+            new_large_folders: [],
+            owner_deltas: deltas,
+        })
+        assert summary.contains("game-master")
+    }
+}
+
+test "other_bots are skipped in reclaim_estimate and plan_cleanup" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-other-bot")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/other-bot/node_modules/pkg")?
+        std.sys.Fs.write("$root/other-bot/package.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("$root/other-bot/node_modules/pkg/x.bin", std.bytes.Bytes.zeroed(200_000).into_vec())?
+        std.sys.Fs.make_dir_all("$root/mine/node_modules/pkg")?
+        std.sys.Fs.write("$root/mine/package.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.write("$root/mine/node_modules/pkg/y.bin", std.bytes.Bytes.zeroed(200_000).into_vec())?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let (d, _) = finish_scan_disk(root, 1_900_000_000)
+        let scan_root = d.root.clone()
+        let policy_json = "{\"other_bots\":[{\"name\":\"other-bot\",\"path_prefix\":\"$scan_root/other-bot\"}]}"
+        std.sys.Fs.write("$state_dir/policy.json", std.bytes.of_str(policy_json))?
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write: WriteRoots.new(),
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let loaded = load_active_policy(launch)
+        assert loaded.found_custom_file
+        assert loaded.policy.other_bots.len() >= 1
+        let acq = AcquiredScan {
+            cache_key: "",
+            held_disk: .None,
+            scope: 0,
+            scanned_at_unix: 1_900_000_000,
+            scan_ms: 1,
+            from_cache: false,
+            resolved_path: scan_root.clone(),
+            diagnostics: ScanDiagnostics {},
+        }
+        let f = Filters { size: 0, age: 0, categories: 0, query: "", trees: false }
+        let candidates = cleanup_candidates(mut d, f, false)
+        let probe: Vec<CleanupRow> = []
+        for c in candidates { probe.push(c.clone()) }
+        probe.push(CleanupRow {
+            path: "$scan_root/other-bot/node_modules",
+            bytes: 200_000,
+            size: "200 KB",
+            category: "node_modules",
+            reason: "Comes back with npm install",
+            age_days: 1,
+            matched: true,
+            removable: true,
+            inspect_only: false,
+            worktree: false,
+        })
+        let (_, cleanup_skipped) = filter_cleanup_by_policy(probe, loaded.policy)
+        let skipped_bot = false
+        for s in cleanup_skipped {
+            if s.path.contains("other-bot") { skipped_bot = true }
+        }
+        assert skipped_bot
+        let est = reclaim_estimate_with_policy(mut d, acq, .Fake { snapshots: [], delete_fail: false }, 50, loaded.policy)
+        for row in est.rows {
+            if row.path.contains("other-bot") { assert row.inspect_only }
+        }
+        for s in est.policy_skipped {
+            if s.path.contains("other-bot") { skipped_bot = true }
+        }
+        let write = WriteRoots.new()
+        assert WriteRoots.add(mut write, root) is .Ok(_)
+        let plan_launch = McpLaunch {
+            read: ReadRoots.new(),
+            write,
+            state_dir: state_dir.clone(),
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let (plan_res, _) = plan_cleanup(plan_launch, PlanStore { plans: [] }, ScanCache {}, ["$scan_root/other-bot/node_modules"], "trash", 1_900_000_100, .Real)
+        match plan_res {
+            .Err(msg) => assert msg.contains("no valid") || msg.contains("other")
+            .Ok((plan, _)) => {
+                assert plan.items.is_empty() || plan.rejected.len() >= 1
+                let rejected_bot = false
+                for r in plan.rejected { if r.contains("other-bot") || r.contains("other bot") { rejected_bot = true } }
+                assert rejected_bot
+            }
+        }
+    }
+}
+
+test "plan_cleanup refuses MKV keep decisions and protected paths" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("leech-mkv-keep")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/Downloads")?
+        std.sys.Fs.write("$root/Downloads/clip.mkv", std.bytes.Bytes.zeroed(1000).into_vec())?
+        let state_dir = "$root/state"
+        std.sys.Fs.make_dir_all(state_dir)?
+        let policy_json = "{\"user_decisions\":[{\"id\":\"keep-mkv\",\"path_prefix\":\"$root/Downloads\",\"file_ext\":\".mkv\",\"action\":\"keep\",\"reason\":\"User decision: keep MKV files in ~/Downloads\"}]}"
+        std.sys.Fs.write("$state_dir/policy.json", std.bytes.of_str(policy_json))?
+        let write = WriteRoots.new()
+        assert WriteRoots.add(mut write, root) is .Ok(_)
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write,
+            state_dir,
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: false,
+        }
+        let (plan_res, _) = plan_cleanup(launch, PlanStore { plans: [] }, ScanCache {}, ["$root/Downloads/clip.mkv"], "trash", 1_900_000_200, .Real)
+        match plan_res {
+            .Err(_) => {}
+            .Ok((plan, _)) => {
+                let hit = false
+                for r in plan.rejected { if r.contains("MKV") || r.contains("keep") { hit = true } }
+                assert hit
+            }
+        }
+        assert std.sys.Fs.exists("$root/Downloads/clip.mkv") ?? false
+    }
+}
+
+test "delete_local_snapshot refuses com.apple.os.update even without a policy file" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume } {
+        let launch = McpLaunch {
+            read: ReadRoots.new(),
+            write: WriteRoots.new(),
+            state_dir: "/no-such-leech-policy-state",
+            protect: [],
+            allow_delete: true,
+            allow_permanent_delete: false,
+            allow_snapshot_delete: true,
+        }
+        match delete_local_snapshot(launch, PlanStore { plans: [] }, "com.apple.os.update-ABC", "plan", "x", 1, .Fake { snapshots: [], delete_fail: false }) {
+            .Err(msg) => assert msg.contains("protected") || msg.contains("os.update")
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "diskutil plist parser reads integer keys and purgeable math" {
+    let plist = "<?xml version=\"1.0\"?><plist><dict>
+	<key>VolumeAvailableCapacity</key>
+	<integer>1000</integer>
+	<key>VolumeAvailableCapacityForImportantUsage</key>
+	<integer>1500</integer>
+	<key>APFSContainerFree</key>
+	<integer>9</integer>
+</dict></plist>"
+    assert plist_u64_for_key(plist, "VolumeAvailableCapacity") == .Some(1000)
+    assert plist_u64_for_key(plist, "VolumeAvailableCapacityForImportantUsage") == .Some(1500)
+    assert purgeable_from_diskutil_plist(plist) == 500
+    let fallback = "<plist><dict><key>Purgeable</key><integer>42</integer></dict></plist>"
+    assert purgeable_from_diskutil_plist(fallback) == 42
+}
+
+test "df vs du gap math and snapshot_growth_alert" {
+    assert df_du_gap(1000, 400, 100) == 500
+    assert df_du_gap(100, 80, 50) == 0
+    let (no_snap, _) = snapshot_growth_alert_from(10, 100, 50, 110, 0)
+    assert !no_snap
+    let (alert, reason) = snapshot_growth_alert_from(100, 500, 180, 510, 2)
+    assert alert
+    assert reason.contains("grew faster")
+    let (quiet, _) = snapshot_growth_alert_from(100, 500, 110, 600, 2)
+    assert !quiet
+    let snaps: Vec<LocalSnapshot> = [
+        LocalSnapshot { id: "com.apple.TimeMachine.2024-01-01-000000.local", date: "2024-01-01T00:00:00", kind: "timemachine", deletable: true },
+    ]
+    let first = explain_disk_usage_from_parts("/tmp", "/", 2000, 500, 400, 100, snaps.clone(), .None, false, 1, "full")
+    assert first.df_used_bytes == 1500
+    assert first.unaccounted_gap_bytes == 1000
+    assert first.local_snapshots.count == 1
+    assert first.local_snapshots.estimated_snapshot_held_bytes == 1000
+    assert !first.snapshot_growth_alert
+    let prev = DfDuHistoryRecord { path: "/tmp", at_unix: 1, unaccounted_gap_bytes: 100, live_scanned_bytes: 400, purgeable_bytes: 100, snapshot_count: 1 }
+    let second = explain_disk_usage_from_parts("/tmp", "/", 3000, 500, 410, 100, snaps, .Some(prev), false, 2, "full")
+    assert second.snapshot_growth_alert
+}
+
+test "MCP catalog lists get_policy and explain_disk_usage as read-only" {
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let catalog = build_mcp_catalog(launch)?
+    let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+    let _ = session.take_outbound()
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    let lines = std.bytes.Bytes.new()
+    for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())) }
+    let text = lines.into_str_lossy()
+    assert text.contains("get_policy")
+    assert text.contains("explain_disk_usage")
+}

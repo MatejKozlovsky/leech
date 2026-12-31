@@ -56,6 +56,8 @@ pub struct McpLaunch {
     pub cache_max_bytes: u64 = DEFAULT_MCP_CACHE_MAX_BYTES
     pub plan_ttl_secs: u32 = DEFAULT_MCP_PLAN_TTL_SECS
     pub incremental_max_age_days: u64 = DEFAULT_INCREMENTAL_MAX_AGE_DAYS
+    /// Optional `--policy-file` path. When unset, `<state_dir>/policy.json` is used if present.
+    pub policy_file: Option<str> = .None
 }
 
 pub const DEFAULT_MCP_CACHE_TTL_SECS: u32 = 900
@@ -86,6 +88,7 @@ pub fn McpLaunch.clone_for_http(l: McpLaunch) -> McpLaunch {
         cache_max_bytes: l.cache_max_bytes,
         plan_ttl_secs: l.plan_ttl_secs,
         incremental_max_age_days: l.incremental_max_age_days,
+        policy_file: l.policy_file.clone(),
     }
 }
 
@@ -117,6 +120,7 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
     let cache_max_bytes_slot: u64 = DEFAULT_MCP_CACHE_MAX_BYTES
     let plan_ttl_slot: u32 = DEFAULT_MCP_PLAN_TTL_SECS
     let incremental_max_age_days = DEFAULT_INCREMENTAL_MAX_AGE_DAYS
+    let policy_file_slot: Option<str> = .None
     let i: u64 = 0
     while i < args.len() {
         let flag = args[i]
@@ -209,6 +213,16 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
             i += 1
             continue
         }
+        if flag == "--policy-file" {
+            if i + 1 >= args.len() { return .Err("missing value for --policy-file") }
+            i += 1
+            let p = args[i].clone()
+            if p == "" { return .Err("invalid --policy-file") }
+            if !(std.sys.Fs.exists(p) ?? false) { return .Err("policy file does not exist: $p") }
+            policy_file_slot = .Some(p)
+            i += 1
+            continue
+        }
         return .Err("unknown flag: $flag")
     }
     if allow_permanent_delete_flag && !allow_delete_flag { return .Err("--allow-permanent-delete requires --allow-delete") }
@@ -230,6 +244,7 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
         cache_max_bytes: cache_max_bytes_slot,
         plan_ttl_secs: plan_ttl_slot,
         incremental_max_age_days,
+        policy_file: policy_file_slot,
     })
 }
 
@@ -400,6 +415,7 @@ pub struct EntryRow {
     pub size: str
     pub modified_unix: u32
     pub directory: bool
+    pub owner: str = ""
 }
 
 /// Largest folders/files under a finished `Disk` at `scope` (0 = scan root).
@@ -587,10 +603,15 @@ fn find_child_named(d: Disk, parent: u32, name: str) -> Option<u32> {
 
 /// Runs a full disk scan and returns the finished `Disk` plus elapsed milliseconds.
 pub fn finish_scan_disk(root: str, now: u32) -> (Disk, u64) needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
+    finish_scan_disk_excluding(root, now, [])
+}
+
+pub fn finish_scan_disk_excluding(root: str, now: u32, excluded: Vec<str>) -> (Disk, u64) needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Clock, std.sys.Env } {
     let scan_root = real_root(root)
     let d = Disk.new(scan_root, now)
     let scan = Scan.new()
     scan.linux_environment()
+    scan.set_excluded(excluded.clone())
     defer (move scan).close()
     let start = std.perf.now_ns()
     scope {

@@ -64,6 +64,7 @@ pub struct IncrementalConfig {
     pub max_age_days: u64
     pub verify: bool
     pub backend: FseventsBackend
+    pub excluded_scan_paths: Vec<str> = []
 }
 
 pub struct IncrementalBaseline {
@@ -86,21 +87,21 @@ pub fn finish_scan_configured(
     let can_incremental = on_macos || fake_fsevents
     match cfg.mode {
         .Full => {
-            let (disk, ms) = finish_scan_disk(scan_root, now)
+            let (disk, ms) = finish_scan_disk_excluding(scan_root, now, cfg.excluded_scan_paths)
             return (disk, ms, ScanDiagnostics { mode_used: "full", ..ScanDiagnostics {} })
         }
         .Incremental if !can_incremental => {
-            let (disk, ms) = finish_scan_disk(scan_root, now)
+            let (disk, ms) = finish_scan_disk_excluding(scan_root, now, cfg.excluded_scan_paths)
             return (disk, ms, ScanDiagnostics { mode_used: "full", fallback_reason: .Some("IncrementalScanUnsupportedPlatform"), fsevents_error_detail: .Some(fsevents_fallback_detail("IncrementalScanUnsupportedPlatform")), ..ScanDiagnostics {} })
         }
         .Auto if !can_incremental => {
-            let (disk, ms) = finish_scan_disk(scan_root, now)
+            let (disk, ms) = finish_scan_disk_excluding(scan_root, now, cfg.excluded_scan_paths)
             return (disk, ms, ScanDiagnostics { mode_used: "full", ..ScanDiagnostics {} })
         }
         .Auto | .Incremental => match try_incremental(scan_root, now, cfg, prior) {
             .Ok(res) => res
             .Err(reason) => {
-                let (disk, ms) = finish_scan_disk(scan_root, now)
+                let (disk, ms) = finish_scan_disk_excluding(scan_root, now, cfg.excluded_scan_paths)
                 let (fb, detail) = fsevents_fallback_diag(reason)
                 (disk, ms, ScanDiagnostics { mode_used: "full", fallback_reason: .Some(fb), fsevents_error_detail: detail, ..ScanDiagnostics {} })
             }
@@ -162,7 +163,7 @@ fn try_incremental(
     d.now = now
     let dirs = dirs_for_events(scan_root, collect.events, collect.stream_flags)
     let start = std.perf.now_ns()
-    let rescanned = run_partial_rescans(mut d, dirs)
+    let rescanned = run_partial_rescans(mut d, dirs, cfg.excluded_scan_paths)
     d.finish()
     let scan_ms = (std.perf.now_ns() - start) / 1_000_000
     let diag = ScanDiagnostics {
@@ -174,7 +175,7 @@ fn try_incremental(
     }
     if cfg.verify {
         let inc_total = d.bytes(0)
-        let (full, _) = finish_scan_disk(scan_root, now)
+        let (full, _) = finish_scan_disk_excluding(scan_root, now, cfg.excluded_scan_paths)
         return .Ok((d, scan_ms, ScanDiagnostics { verify_drift_bytes: .Some(full.bytes(0).to_i64() - inc_total.to_i64()), ..diag }))
     }
     .Ok((d, scan_ms, diag))
@@ -237,10 +238,11 @@ fn dirs_for_events(root: str, events: Vec<RawFsevent>, stream_flags: u32) -> Vec
     restored
 }
 
-fn run_partial_rescans(mut d: Disk, dirs: Vec<str>) -> u64 needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Fs, std.sys.Env } {
+fn run_partial_rescans(mut d: Disk, dirs: Vec<str>, excluded: Vec<str>) -> u64 needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Fs, std.sys.Env } {
     if dirs.is_empty() { return 0 }
     let jobs: Vec<(u32, str)> = []
     for dir in dirs {
+        if path_is_excluded(dir, excluded) { continue }
         let (dd, node_opt) = disk_node_at(move d, dir.clone())
         d = dd
         if node_opt is .Some(node) {
@@ -265,6 +267,7 @@ fn run_partial_rescans(mut d: Disk, dirs: Vec<str>) -> u64 needs { std.tasks.Tas
     let next_id = disk_max_node_id(d)
     let scan = Scan.new()
     scan.linux_environment()
+    scan.set_excluded(excluded.clone())
     defer (move scan).close()
     let before = d.bytes(0)
     scope {

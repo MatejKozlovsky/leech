@@ -304,6 +304,7 @@ pub struct ChangesReport {
     pub total_delta: i64
     pub folders: Vec<FolderChange>
     pub new_large_folders: Vec<SnapshotFolder>
+    pub owner_deltas: Vec<OwnerDelta> = []
 }
 
 pub fn diff_snapshots(baseline: SnapshotRecord, after: SnapshotRecord, limit: u64, min_delta: u64) -> ChangesReport {
@@ -339,6 +340,7 @@ pub fn diff_snapshots(baseline: SnapshotRecord, after: SnapshotRecord, limit: u6
         total_delta: after.total_bytes.to_i64() - baseline.total_bytes.to_i64(),
         folders: move changes,
         new_large_folders: move new_large,
+        owner_deltas: [],
     }
 }
 

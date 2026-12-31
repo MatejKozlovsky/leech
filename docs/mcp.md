@@ -28,6 +28,7 @@ leech mcp --headless \
 - `--allow-permanent-delete` — allow `apply_cleanup` with `method: "delete"` (otherwise trash-only)
 - `--allow-snapshot-delete` — enables `delete_local_snapshot` only (`list_local_snapshots` is always read-only)
 - `--protect PATH` — extra protected prefixes (in addition to defaults such as `~/`, `/System`, `/usr`, `/Applications`, active git checkouts)
+- `--policy-file PATH` — JSON policy file (otherwise `<state-dir>/policy.json` if present). See [policy.example.json](policy.example.json).
 
 Repeat `--automation-read-root` / `--automation-write-root` for multiple grants. Paths are resolved and `..` is rejected.
 
@@ -110,6 +111,8 @@ Save to `~/Library/LaunchAgents/com.github.cyriltovena.leech.mcp.plist`, then `l
 | `disk_status` | Volume capacity for the requested path (echoed as `requested_path` with `mount_point` and `volume_label`), swap note, local snapshot count |
 | `reclaim_estimate` | Ranked reclaim opportunities |
 | `list_local_snapshots` | tmutil local snapshot names (macOS; empty list elsewhere) |
+| `get_policy` | Active cleanup policy (custom file or built-in safe defaults) |
+| `explain_disk_usage` | df vs du: live scan, purgeable space, local snapshots, unaccounted gap |
 
 Every read-only tool carries MCP annotations: `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, plus a human `title`.
 
@@ -122,6 +125,8 @@ Scan-related tools return `scanned_at_unix`, `from_cache`, and diagnostics (`mod
 | `plan_cleanup` | `--allow-delete`, write roots | Validate paths; mint `plan_id`, `confirm_phrase`, `items_digest`, and `expires_at_unix` (`--plan-ttl`, default 30 min) |
 | `apply_cleanup` | same | Trash or delete after exact confirm phrase; returns `moved_bytes` (planned size applied) and `freed_bytes` (actual `df` delta). Trash summaries note that space frees only after emptying Trash. |
 | `delete_local_snapshot` | `--allow-delete` and `--allow-snapshot-delete` | Delete one `com.apple.TimeMachine.*` snapshot via plan |
+
+Policy (`<state_dir>/policy.json` or `--policy-file`) is read-only input. `protected_paths`, `user_decisions` (`keep`/`skip`), and `other_bots` are skipped or flagged in `cleanup_candidates` and `reclaim_estimate`, and refused in `plan_cleanup` / `apply_cleanup`. `delete_local_snapshot` always refuses names matching `protected_snapshot_prefixes`, including `com.apple.os.update` when no policy file exists. `excluded_scan_paths` are never opened by MCP scans. `largest_entries` includes `owner` and `by_owner`; `changes_since` includes `owner_deltas`.
 
 Destructive tools set `destructiveHint: true`. `apply_cleanup` and `delete_local_snapshot` expect approval cards in clients such as Grok Bot.
 
@@ -174,6 +179,8 @@ Successful or attempted deletes append JSON lines to `$state_dir/audit.jsonl`:
 | `disk_persist.blood` | `.tree.json` disk serialization for snapshots |
 | `mcp_snapshots.blood` | Persisted snapshots and diffs |
 | `mcp_maintenance.blood` | Disk status, reclaim, plans, tmutil, audit |
+| `mcp_policy.blood` | Policy file schema, owner attribution, cleanup gates |
+| `mcp_diskops.blood` | df vs du explanation, diskutil plist parse, gap history |
 
 Build with Blood (`blood build` / `blood test`). The `leech` binary must be on `PATH` for MCP configs.
 
