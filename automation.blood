@@ -189,7 +189,6 @@ pub fn McpLaunch.parse(args: [str]) -> Result<McpLaunch, str> needs { std.os.Lib
         return .Err("unknown flag: $flag")
     }
     if allow_permanent_delete_flag && !allow_delete_flag { return .Err("--allow-permanent-delete requires --allow-delete") }
-    if allow_snapshot_delete_flag && !allow_delete_flag { return .Err("--allow-snapshot-delete requires --allow-delete") }
     if http_bind_slot is .Some(_) && token_file_slot is .None { return .Err("HTTP mode requires --token-file") }
     let state_dir = if state_dir_slot == "" { default_mcp_state_dir() } else { state_dir_slot }
     .Ok(McpLaunch {

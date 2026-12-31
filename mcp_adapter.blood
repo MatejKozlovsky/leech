@@ -522,10 +522,13 @@ fn run_apply_cleanup(mut state: McpState, args: ApplyCleanupArgs, now: u32) -> m
     }
 }
 
+@derive(std.Json)
+priv struct ListLocalSnapshotsOut { snapshots: Vec<LocalSnapshot> }
+
 fn run_list_local_snapshots(tm: TmutilBackend, args: ListLocalSnapshotsArgs) -> mcp.Tool.Result needs { std.sys.Process } {
     let vol = args.volume ?? ""
     let rows = tmutil_list_backend(tm, vol)
-    tool_json_summary(rows.clone(), "${rows.len()} local snapshots")
+    tool_json_summary(ListLocalSnapshotsOut { snapshots: rows.clone() }, "${rows.len()} local snapshots")
 }
 
 fn run_delete_snapshot(mut state: McpState, args: DeleteSnapshotArgs, now: u32) -> mcp.Tool.Result needs { Volume, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.FsSys, std.sys.Env } {
@@ -604,6 +607,12 @@ pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
             "Disk status",
         ),
         tool_read("reclaim_estimate", "Ranked reclaim opportunities.", mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"},"refresh":{"type":"boolean"}},"required":["path"]}"#)?, "Reclaim estimate"),
+        tool_read(
+            "list_local_snapshots",
+            "List tmutil local snapshots (macOS).",
+            mcp.Schema.parse(r#"{"type":"object","properties":{"volume":{"type":"string"}}}"#)?,
+            "List local snapshots",
+        ),
     ]
     if launch.allow_delete {
         tools.push(tool_read(
@@ -621,12 +630,6 @@ pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
             "Apply cleanup",
         ))
         if launch.allow_snapshot_delete {
-            tools.push(tool_read(
-                "list_local_snapshots",
-                "List tmutil local snapshots (macOS).",
-                mcp.Schema.parse(r#"{"type":"object","properties":{"volume":{"type":"string"}}}"#)?,
-                "List local snapshots",
-            ))
             tools.push(tool_destructive(
                 "delete_local_snapshot",
                 "Delete one com.apple.TimeMachine local snapshot after plan_cleanup (date + plan_id + confirm).",

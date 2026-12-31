@@ -26,7 +26,7 @@ leech mcp --headless \
 ```
 
 - `--allow-permanent-delete` — allow `apply_cleanup` with `method: "delete"` (otherwise trash-only)
-- `--allow-snapshot-delete` — `list_local_snapshots` / `delete_local_snapshot` (tmutil, one snapshot per call; never `os.update`, never `thinlocalsnapshots`)
+- `--allow-snapshot-delete` — enables `delete_local_snapshot` only (`list_local_snapshots` is always read-only)
 - `--protect PATH` — extra protected prefixes (in addition to defaults such as `~/`, `/System`, `/usr`, `/Applications`, active git checkouts)
 
 Repeat `--automation-read-root` / `--automation-write-root` for multiple grants. Paths are resolved and `..` is rejected.
@@ -91,6 +91,7 @@ Save to `~/Library/LaunchAgents/com.github.cyriltovena.leech.mcp.plist`, then `l
 | `changes_since` | Diff current scan vs a stored snapshot (`since`: `last`, unix time, or `24h`) |
 | `disk_status` | Volume capacity, swap note, local Time Machine snapshot count |
 | `reclaim_estimate` | Ranked reclaim opportunities |
+| `list_local_snapshots` | tmutil local snapshot names (macOS; empty list elsewhere) |
 
 Every read-only tool carries MCP annotations: `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, plus a human `title`.
 
@@ -102,8 +103,7 @@ Scan-related tools return `scanned_at_unix` and `from_cache`. Persisted snapshot
 | --- | --- | --- |
 | `plan_cleanup` | `--allow-delete`, write roots | Validate paths; mint `plan_id` + confirm phrase (10 min TTL) |
 | `apply_cleanup` | same | Trash or delete after exact confirm phrase; `mtime`/size re-check |
-| `list_local_snapshots` | `--allow-snapshot-delete` | List tmutil local snapshots |
-| `delete_local_snapshot` | same | Delete one `com.apple.TimeMachine.*` snapshot via plan |
+| `delete_local_snapshot` | `--allow-delete` and `--allow-snapshot-delete` | Delete one `com.apple.TimeMachine.*` snapshot via plan |
 
 Destructive tools set `destructiveHint: true`. `apply_cleanup` and `delete_local_snapshot` expect approval cards in clients such as Grok Bot.
 
@@ -155,6 +155,19 @@ Successful or attempted deletes append JSON lines to `$state_dir/audit.jsonl`:
 | `mcp_maintenance.blood` | Disk status, reclaim, plans, tmutil, audit |
 
 Build with Blood (`blood build` / `blood test`). The `leech` binary must be on `PATH` for MCP configs.
+
+### Acceptance suite (run after every MCP fix)
+
+From the repo root, with `blood` on `PATH`:
+
+```sh
+chmod +x tools/macos-mcp-acceptance.sh
+tools/macos-mcp-acceptance.sh
+```
+
+With no argument, the script uses a temp workdir. On macOS it defaults the large read root to `~/Library/Caches`; on Linux CI it builds a sparse tree and may pass `--cache-max-bytes` so cache behavior is exercised without your machine paths.
+
+The script runs `blood test`, `blood build -o leech`, asserts `blood` did not rewrite `package.lock` / `package.blood`, then stdio and HTTP MCP checks (gated cleanup, cache subpaths, summaries, `list_snapshots` with `{}`, bearer auth, and on macOS tmutil parity for `list_local_snapshots`). It never calls `delete_local_snapshot`.
 
 ### Headless MCP on Linux (CI / servers)
 

@@ -77,6 +77,21 @@ test "launchd plist contains program arguments" {
     assert plist.contains("mcp")
 }
 
+test "list_local_snapshots is always in the catalog without delete flags" {
+    let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
+    let catalog = build_mcp_catalog(launch)?
+    let session = mcp.Session.new(mcp.Session.Config.new("leech", "test"), move catalog)?
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#)
+    let _ = session.take_outbound()
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    let lines = std.bytes.Bytes.new()
+    for frame in session.take_outbound() { lines.push_str(std.text.from_utf8_lossy(frame.bytes.view_of())) }
+    let text = lines.into_str_lossy()
+    assert text.contains("list_local_snapshots")
+    assert !text.contains("delete_local_snapshot")
+}
+
 test "MCP tools/list marks read-only hints" {
     let launch = McpLaunch { read: ReadRoots.new(), write: WriteRoots.new(), state_dir: "/tmp", protect: [], allow_delete: false, allow_permanent_delete: false, allow_snapshot_delete: false }
     let catalog = build_mcp_catalog(launch)?
