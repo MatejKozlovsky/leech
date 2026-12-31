@@ -1,7 +1,7 @@
 /// Persisted MCP scan snapshots and diffs (writes only under --state-dir).
 namespace leech
 
-pub const SNAPSHOT_VERSION: u64 = 1
+pub const SNAPSHOT_VERSION: u64 = 2
 pub const MAX_SNAPSHOTS_PER_ROOT: u64 = 30
 pub const SNAPSHOT_FOLDER_DEPTH: u64 = 3
 pub const SNAPSHOT_TOP_FOLDERS: u64 = 64
@@ -47,6 +47,11 @@ pub struct SnapshotRecord {
     pub trash_estimate_bytes: u64
     pub folders: Vec<SnapshotFolder>
     pub cleanup_categories: Vec<SnapshotCategory>
+    pub fsevents_last_id: Option<u64> = .None
+    pub fsevents_uuid: Option<str> = .None
+    pub fsevents_persistent: Option<bool> = .None
+    pub disk_tree_file: Option<str> = .None
+    pub scan_mode_used: Option<str> = .None
 }
 
 pub fn snapshot_from_disk(move d: Disk, scan_ms: u64) -> (SnapshotRecord, Disk) {
@@ -155,12 +160,26 @@ fn register_snapshot_in_index(state_dir: str, move meta: SnapshotMeta) -> Result
     return .Ok(())
 }
 
-pub fn save_snapshot(state_dir: str, snap: SnapshotRecord, read: ReadRoots) -> Result<str, str> needs { std.sys.Fs, std.os.Libc, std.sys.FsSys, std.sys.Env } fails { std.sys.IoError } {
+pub fn save_snapshot(state_dir: str, mut snap: SnapshotRecord, read: ReadRoots) -> Result<str, str> needs { std.sys.Fs, std.os.Libc, std.sys.FsSys, std.sys.Env } fails { std.sys.IoError } {
+    save_snapshot_bundle(state_dir, mut snap, .None, read)?
+}
+
+pub fn save_snapshot_bundle(
+    state_dir: str,
+    mut snap: SnapshotRecord,
+    disk: Option<Disk>,
+    read: ReadRoots,
+) -> Result<str, str> needs { std.sys.Fs, std.os.Libc, std.sys.FsSys, std.sys.Env } fails { std.sys.IoError } {
     if !read.allows(snap.root) { return .Err("snapshot root is outside granted read paths") }
     let bucket = snapshot_bucket(snap.root)
     let dir = "$state_dir/$bucket"
     std.sys.Fs.make_dir_all(dir)?
     let file = "$dir/${snap.scanned_at_unix}.json"
+    if disk is .Some(d) {
+        let tree_path = disk_tree_path_for(file.clone())
+        persist_disk_tree(tree_path, d)?
+        snap.disk_tree_file = .Some(tree_path)
+    }
     let json = std.json.encode(snap)
     std.sys.Fs.write(file, std.bytes.of_str(json))?
   let meta = SnapshotMeta {

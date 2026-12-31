@@ -1,0 +1,241 @@
+/// Serialize a finished `Disk` beside MCP snapshot JSON for incremental rescans.
+namespace leech
+
+pub const DISK_TREE_VERSION: u64 = 1
+
+@derive(std.Json)
+pub struct PersistedNode {
+    pub bytes: u64
+    pub bloat: u64
+    pub parent: u32
+    pub first: u32
+    pub next: u32
+    pub name_at: u32
+    pub name_len: u16
+    pub newest: u32
+    pub marks: u16
+    pub role: u8
+    pub dir: bool
+    pub incomplete: bool
+    pub protected: bool
+    pub files: u32
+    pub contains_managed: bool
+}
+
+@derive(std.Json)
+pub struct PersistedItem {
+    pub device: u64
+    pub ino: u64
+    pub ino_hi: u64
+    pub seconds: u32
+    pub nanos: u32
+    pub windows_eligible: bool
+    pub node: u32
+    pub kind: str
+    pub configured: bool
+    pub touched: u32
+    pub gone: bool
+    pub matched: bool
+    pub inspect_only: bool
+}
+
+@derive(std.Json)
+pub struct PersistedCargoTarget { pub project: u32, pub path: str }
+
+@derive(std.Json)
+pub struct PersistedDiskTree {
+    pub version: u64 = DISK_TREE_VERSION
+    pub root: str
+    pub now: u32
+    pub files: u64
+    pub denied: u64
+    pub skipped: u64
+    pub worktrees: bool
+    pub names_hex: str
+    pub nodes: Vec<PersistedNode>
+    pub items: Vec<PersistedItem>
+    pub trees: Vec<u32>
+    pub cargo_targets: Vec<PersistedCargoTarget>
+    pub sums_bytes: Vec<u64>
+    pub sums_count: Vec<u64>
+}
+
+pub fn disk_tree_path_for(snapshot_json: str) -> str {
+    if snapshot_json.ends_with(".json") { return "${snapshot_json[0..snapshot_json.len() - 5]}.tree.json" }
+    "$snapshot_json.tree.json"
+}
+
+pub fn persist_disk_tree(path: str, d: Disk) -> Result<(), str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tree = encode_disk_tree(d)
+    let json = std.json.encode(tree)
+    std.sys.Fs.write(path, std.bytes.of_str(json))?
+    .Ok(())
+}
+
+pub fn load_disk_tree(path: str) -> Result<Disk, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let text = std.text.from_utf8_lossy(raw)
+    match try std.json.decode<PersistedDiskTree>(text) {
+        .Ok(t) => decode_disk_tree(t)
+        .Err(_) => .Err("invalid disk tree json")
+    }
+}
+
+/// Same as `load_disk_tree`, but maps read I/O errors to `Result::Err` instead of failing.
+pub fn try_load_disk_tree(path: str) -> Result<Disk, str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Err("disk tree read failed") }
+    let text = std.text.from_utf8_lossy(raw)
+    match try std.json.decode<PersistedDiskTree>(text) {
+        .Ok(t) => decode_disk_tree(t)
+        .Err(_) => .Err("invalid disk tree json")
+    }
+}
+
+fn encode_disk_tree(d: Disk) -> PersistedDiskTree {
+    let nodes: Vec<PersistedNode> = []
+    for n in d.nodes {
+        nodes.push(PersistedNode {
+            bytes: n.bytes, bloat: n.bloat, parent: n.parent, first: n.first, next: n.next, name_at: n.name_at, name_len: n.name_len
+            newest: n.newest, marks: n.marks, role: n.role, dir: n.dir, incomplete: n.incomplete, protected: n.protected, files: n.files
+            contains_managed: n.contains_managed,
+        })
+    }
+    let items: Vec<PersistedItem> = []
+    for it in d.items {
+        items.push(PersistedItem {
+            device: it.identity.device, ino: it.identity.ino, ino_hi: it.identity.ino_hi, seconds: it.identity.seconds, nanos: it.identity.nanos
+            windows_eligible: it.windows_eligible, node: it.node, kind: it.kind.label(), configured: it.configured, touched: it.touched
+            gone: it.gone, matched: it.matched, inspect_only: it.inspect_only,
+        })
+    }
+    let sums_bytes: Vec<u64> = []
+    let sums_count: Vec<u64> = []
+    for s in d.sums { sums_bytes.push(s.bytes); sums_count.push(s.count) }
+    let cargo_targets: Vec<PersistedCargoTarget> = []
+    for (project, path) in d.cargo_targets { cargo_targets.push(PersistedCargoTarget { project, path: path.clone() }) }
+    PersistedDiskTree {
+        root: d.root.clone(),
+        now: d.now,
+        files: d.files,
+        denied: d.denied,
+        skipped: d.skipped,
+        worktrees: d.worktrees,
+        names_hex: bytes_hex(d.names),
+        nodes,
+        items,
+        trees: d.trees.clone(),
+        cargo_targets,
+        sums_bytes,
+        sums_count,
+    }
+}
+
+fn decode_disk_tree(move t: PersistedDiskTree) -> Result<Disk, str> {
+    if t.version != DISK_TREE_VERSION { return .Err("unsupported disk tree version") }
+    let names = bytes_from_hex(t.names_hex)?
+    let nodes: Vec<Node> = []
+    for pn in t.nodes {
+        nodes.push(Node {
+            bytes: pn.bytes, bloat: pn.bloat, parent: pn.parent, first: pn.first, next: pn.next, name_at: pn.name_at, name_len: pn.name_len
+            newest: pn.newest, marks: pn.marks, role: pn.role, dir: pn.dir, incomplete: pn.incomplete, protected: pn.protected, files: pn.files
+            contains_managed: pn.contains_managed,
+        })
+    }
+    let items: Vec<Item> = []
+    for pi in t.items {
+        let kind = kind_from_label(pi.kind)?
+        items.push(Item {
+            identity: EntryId { device: pi.device, ino: pi.ino, ino_hi: pi.ino_hi, seconds: pi.seconds, nanos: pi.nanos }
+            windows_eligible: pi.windows_eligible, node: pi.node, kind, configured: pi.configured, touched: pi.touched
+            gone: pi.gone, matched: pi.matched, inspect_only: pi.inspect_only,
+        })
+    }
+    let sums = [Sum {}; 15]
+    for i in 0..std.num.min(sums.len(), t.sums_bytes.len()) {
+        sums[i] = Sum { bytes: t.sums_bytes[i], count: if i < t.sums_count.len() { t.sums_count[i] } else { 0 } }
+    }
+    let cargo_targets: Vec<(u32, str)> = []
+    for ct in t.cargo_targets { cargo_targets.push((ct.project, ct.path.clone())) }
+    let d = Disk {
+        root: t.root,
+        nodes,
+        names,
+        items,
+        trees: t.trees,
+        worktrees: t.worktrees,
+        owner: std.Map.new(),
+        late: [],
+        folder_ids: std.Map.new(),
+        file_ids: std.Map.new(),
+        cargo_targets,
+        cache_tags: std.Set.new(),
+        counted: std.Set.new(),
+        sums,
+        files: t.files,
+        denied: t.denied,
+        skipped: t.skipped,
+        now: t.now,
+    }
+    .Ok(d)
+}
+
+fn kind_from_label(label: str) -> Result<Kind, str> {
+    for k in KINDS { if k.label() == label { return .Ok(k) } }
+    .Err("unknown kind: $label")
+}
+
+fn bytes_hex(b: std.bytes.Bytes) -> str {
+    let out = ""
+    for i in 0..b.len() {
+        let byte = b.byte(i)
+        out.push(hex_nibble(byte >> 4))
+        out.push(hex_nibble(byte & 15))
+    }
+    out
+}
+
+fn bytes_from_hex(text: str) -> Result<std.bytes.Bytes, str> {
+    if text.len() % 2 != 0 { return .Err("bad hex") }
+    let out = std.bytes.Bytes.with_capacity(text.len() / 2)
+    let i: u64 = 0
+    while i < text.len() {
+        let hi = hex_val(text.byte(i))?
+        let lo = hex_val(text.byte(i + 1))?
+        out.push_byte(hi * 16 + lo)
+        i += 2
+    }
+    .Ok(out)
+}
+
+fn hex_nibble(v: u8) -> str {
+    let zero: u8 = 48
+    let lower_a: u8 = 97
+    if v < 10 { char_from(v + zero) } else { char_from(v - 10 + lower_a) }
+}
+
+fn hex_val(c: u8) -> Result<u8, str> {
+    let zero: u8 = 48
+    let nine: u8 = 57
+    let lower_a: u8 = 97
+    let lower_f: u8 = 102
+    let upper_a: u8 = 65
+    let upper_f: u8 = 70
+    if c >= zero && c <= nine { return .Ok(c - zero) }
+    if c >= lower_a && c <= lower_f { return .Ok(c - lower_a + 10) }
+    if c >= upper_a && c <= upper_f { return .Ok(c - upper_a + 10) }
+    .Err("bad hex digit")
+}
+
+fn char_from(c: u8) -> str {
+    let buf = std.bytes.Bytes.from_vec([c])
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+pub fn disk_max_node_id(d: Disk) -> u32 {
+    let max: u32 = 0
+    for i in 0..d.nodes.len() {
+        let id = i.to_u32()
+        if id > max { max = id }
+    }
+    max.saturating_add(1)
+}

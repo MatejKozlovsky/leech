@@ -191,6 +191,20 @@ pub fn Scan.linux_environment(mut s: Scan) needs { std.sys.Env, std.os.Libc } {
     if std.os.linux() { s.linux_roots = linux_extra_roots() }
 }
 
+/// Lists one or more folder subtrees (existing node ids) and returns when finished.
+pub fn Scan.run_jobs(s: Scan, jobs: Vec<(u32, str)>, next_id: u32) needs { std.tasks.Tasks, std.os.Libc, Folder } {
+    s.next_id.store(next_id, .Relaxed)
+    s.open.store(jobs.len(), .Release)
+    for (id, root) in jobs {
+        let path = std.bytes.Bytes.with_capacity(root.len())
+        path.push_str(root)
+        let _ = s.todo.send(Work { id, path, cleanup: CLEANUP_NORMAL })
+    }
+    let n = std.num.clamp(std.os.cpu_count(), 2, MAX_WORKERS)
+    std.tasks.parallel_for(n, |_: u64| -> () { list_all(s) })
+    s.found.close()
+}
+
 /// Lists everything below `root` and returns when all of it is in the channel.
 pub fn Scan.run(s: Scan, root: str) needs { std.tasks.Tasks, std.os.Libc, Folder } {
     let actual = root.clone()

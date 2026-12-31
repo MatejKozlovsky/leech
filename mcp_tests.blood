@@ -190,8 +190,12 @@ test "largest_entries kind both at depth 1 does not duplicate folder file sizes"
     }
 }
 
+priv fn test_acquire_opts(refresh: bool) -> AcquireScanOpts {
+    AcquireScanOpts { refresh, mode: .Full, verify: false, backend: .Fake { events: [], last_id: 0, uuid: "", persistent: true } }
+}
+
 test "scan cache avoids a second filesystem scan" {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks, std.mem.Arena, FseventsNative } {
         let dir = std.r#test.TempDir.with_prefix("leech-scan-cache")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -211,11 +215,12 @@ test "scan cache avoids a second filesystem scan" {
             cache_ttl_secs: 900,
             cache_max_entries: 16,
             cache_max_bytes: DEFAULT_MCP_CACHE_MAX_BYTES,
+            incremental_max_age_days: DEFAULT_INCREMENTAL_MAX_AGE_DAYS,
         }
         let now: u32 = 2_100_000_000
-        let (r1, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, false, now)
+        let (r1, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, test_acquire_opts(false), now)
         assert r1 is .Ok(_) && c1.scans_started == 1
-        let (r2, c2) = acquire_scan(move c1, launch, launch.read, launch.state_dir, root, false, now)
+        let (r2, c2) = acquire_scan(move c1, launch, launch.read, launch.state_dir, root, test_acquire_opts(false), now)
         assert c2.scans_started == 1
         match r2 {
             .Ok(acq) => assert acq.from_cache
@@ -225,7 +230,7 @@ test "scan cache avoids a second filesystem scan" {
 }
 
 test "scan cache honors refresh and TTL" {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks, std.mem.Arena, FseventsNative } {
         let dir = std.r#test.TempDir.with_prefix("leech-scan-cache")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -245,18 +250,19 @@ test "scan cache honors refresh and TTL" {
             cache_ttl_secs: 60,
             cache_max_entries: 16,
             cache_max_bytes: DEFAULT_MCP_CACHE_MAX_BYTES,
+            incremental_max_age_days: DEFAULT_INCREMENTAL_MAX_AGE_DAYS,
         }
         let now: u32 = 2_100_000_000
-        let (_, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, false, now)
-        let (_, c2) = acquire_scan(move c1, launch, launch.read, launch.state_dir, root, true, now)
+        let (_, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, test_acquire_opts(false), now)
+        let (_, c2) = acquire_scan(move c1, launch, launch.read, launch.state_dir, root, test_acquire_opts(true), now)
         assert c2.scans_started == 2
-        let (_, c3) = acquire_scan(move c2, launch, launch.read, launch.state_dir, root, false, now + 61)
+        let (_, c3) = acquire_scan(move c2, launch, launch.read, launch.state_dir, root, test_acquire_opts(false), now + 61)
         assert c3.scans_started == 3
     }
 }
 
 test "scan cache serves subpaths from an ancestor entry" {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks, std.mem.Arena, FseventsNative } {
         let dir = std.r#test.TempDir.with_prefix("leech-scan-cache")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -274,10 +280,11 @@ test "scan cache serves subpaths from an ancestor entry" {
             allow_delete: false,
             allow_permanent_delete: false,
             allow_snapshot_delete: false,
+            incremental_max_age_days: DEFAULT_INCREMENTAL_MAX_AGE_DAYS,
         }
         let now: u32 = 2_100_000_000
-        let (_, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, false, now)
-        let (r2, c2) = acquire_scan(move c1, launch, launch.read, launch.state_dir, "$root/sub", false, now)
+        let (_, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, test_acquire_opts(false), now)
+        let (r2, c2) = acquire_scan(move c1, launch, launch.read, launch.state_dir, "$root/sub", test_acquire_opts(false), now)
         assert c2.scans_started == 1
         match r2 {
             .Ok(acq) => assert acq.from_cache && acq.scope != 0
@@ -330,6 +337,7 @@ test "McpState plan store persists between plan_cleanup and apply_cleanup" {
 
 test "scan cache stays usable when max-bytes budget is tiny" {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.mem.Arena, FseventsNative } {
         let dir = std.r#test.TempDir.with_prefix("leech-cache-bytes")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -352,13 +360,14 @@ test "scan cache stays usable when max-bytes budget is tiny" {
             cache_max_bytes: 1,
         }
         let now: u32 = 2_100_000_000
-        let (r1, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, false, now)
+        let (r1, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, test_acquire_opts(false), now)
         match r1 {
             .Ok(acq) => {
                 let (checkout, c2) = checkout_scan(move c1, move acq)
                 assert checkout is .Ok(_)
             }
             .Err(_) => assert false
+        }
         }
     }
 }
@@ -397,6 +406,7 @@ test "plan_cleanup uses recursive directory size and rejects permanent delete wi
 
 test "list_snapshots stdio tools/call accepts arguments {}" {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.mem.Arena, FseventsNative } {
         let dir = std.r#test.TempDir.with_prefix("leech-list-snaps")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -435,11 +445,13 @@ test "list_snapshots stdio tools/call accepts arguments {}" {
         let text = lines.into_str_lossy()
         assert !text.contains("expected a JSON object")
         assert text.contains("snapshots")
+        }
     }
 }
 
 test "largest_entries on cached subpath lists only that subtree" {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc, Folder, Volume, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.mem.Arena, FseventsNative } {
         let dir = std.r#test.TempDir.with_prefix("leech-cache-subpath")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = dir.path()
@@ -461,8 +473,8 @@ test "largest_entries on cached subpath lists only that subtree" {
             allow_snapshot_delete: false,
         }
         let now: u32 = 2_100_000_010
-        let (_, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, false, now)
-        let (r2, c2) = acquire_scan(move c1, launch, launch.read, launch.state_dir, "$root/ccache", false, now)
+        let (_, c1) = acquire_scan(ScanCache {}, launch, launch.read, launch.state_dir, root, test_acquire_opts(false), now)
+        let (r2, c2) = acquire_scan(move c1, launch, launch.read, launch.state_dir, "$root/ccache", test_acquire_opts(false), now)
         match r2 {
             .Ok(acq) => {
                 assert acq.from_cache
@@ -481,6 +493,7 @@ test "largest_entries on cached subpath lists only that subtree" {
                 }
             }
             .Err(_) => assert false
+        }
         }
     }
 }

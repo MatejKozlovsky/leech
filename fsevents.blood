@@ -1,0 +1,307 @@
+/// macOS FSEvents helpers for incremental scans (stubbed on Linux/Windows).
+namespace leech
+
+/// Values match `<FSEvents.h>` (`kFSEventStreamEventFlag*`). File-level bits start at 0x100.
+pub const FLAG_MUST_SCAN_SUBDIRS: u32 = 0x1
+pub const FLAG_USER_DROPPED: u32 = 0x2
+pub const FLAG_KERNEL_DROPPED: u32 = 0x4
+pub const FLAG_HISTORY_DONE: u32 = 0x10
+pub const FLAG_ROOT_CHANGED: u32 = 0x20
+pub const FLAG_MOUNT: u32 = 0x40
+pub const FLAG_UNMOUNT: u32 = 0x80
+pub const FLAG_ITEM_CREATED: u32 = 0x100
+pub const FLAG_ITEM_REMOVED: u32 = 0x200
+pub const FLAG_ITEM_INODE_META_MOD: u32 = 0x400
+pub const FLAG_ITEM_RENAMED: u32 = 0x800
+pub const FLAG_ITEM_MODIFIED: u32 = 0x1000
+pub const FLAG_ITEM_FINDER_INFO_MOD: u32 = 0x2000
+pub const FLAG_ITEM_CHANGE_OWNER: u32 = 0x4000
+pub const FLAG_ITEM_XATTR_MOD: u32 = 0x8000
+pub const FLAG_ITEM_IS_FILE: u32 = 0x1_0000
+pub const FLAG_ITEM_IS_DIR: u32 = 0x2_0000
+pub const FLAG_ITEM_CLONED: u32 = 0x40_0000
+
+pub const MAX_FSEVENTS: u64 = 8192
+pub const PATH_BUF: u64 = 4 * 1024 * 1024
+
+/// Flat out-parameters for C pointers (same pattern as `scan.Want` / `GetFileTime`).
+@repr(C) struct FseventsOutU64 { value: u64 }
+@repr(C) struct FseventsOutU32 { value: u32 }
+@repr(C) struct FseventsOutI32 { value: i32 }
+
+shareable extern service FseventsNative {
+    fn current_event_id(mut out_id: FseventsOutU64) -> i32 = "leech_fsevents_current_event_id"
+    fn volume_uuid(path: std.ffi.CStr, @ptr mut uuid: [u8]) -> i32 = "leech_fsevents_volume_uuid"
+    fn volume_persistent(path: std.ffi.CStr, mut out: FseventsOutI32) -> i32 = "leech_fsevents_volume_persistent"
+    fn collect(
+        root: std.ffi.CStr,
+        since_id: u64,
+        mut last_id: FseventsOutU64,
+        mut flags: FseventsOutU32,
+        @ptr mut paths: [u8],
+        paths_cap: u64,
+        @ptr mut lens: [u32],
+        max_events: u64,
+        mut event_count: FseventsOutU64,
+        @ptr mut event_flags: [u32],
+    ) -> i32 = "leech_fsevents_collect"
+}
+
+pub struct RawFsevent { pub path: str, pub flags: u32 }
+
+pub enum FseventsBackend {
+    Real
+    Fake { events: Vec<RawFsevent>, last_id: u64, uuid: str, persistent: bool }
+}
+
+/// Acceptance / CI: on non-macOS, `LEECH_MCP_FSEVENTS_FAKE=1` seeds baselines; `LEECH_MCP_FSEVENTS_FAKE_PATH` supplies modified paths.
+pub fn mcp_fsevents_backend_from_env() -> FseventsBackend needs { std.sys.Env } {
+    if std.os.target_os() == 1 { return .Real }
+    if std.sys.Env.var("LEECH_MCP_FSEVENTS_FAKE_PATH") is .Some(p) {
+        return .Fake {
+            events: [RawFsevent { path: p.clone(), flags: FLAG_ITEM_MODIFIED }],
+            last_id: 10,
+            uuid: "accept-fake-uuid",
+            persistent: true,
+        }
+    }
+    if std.sys.Env.var("LEECH_MCP_FSEVENTS_FAKE") == .Some("1") {
+        return .Fake { events: [], last_id: 1, uuid: "accept-fake-uuid", persistent: true }
+    }
+    .Real
+}
+
+pub struct FseventsCollect {
+    pub events: Vec<RawFsevent>
+    pub stream_flags: u32
+    pub last_id: u64
+    pub volume_uuid: str
+    pub volume_persistent: bool
+    pub unsupported: bool
+    pub native_error: bool
+    pub error_detail: Option<str> = .None
+}
+
+pub fn volume_fsevents_uuid(root: str) -> Result<str, str> needs { std.os.Libc, FseventsNative, std.mem.Arena } {
+    if std.os.target_os() != 1 { return .Err("fsevents unavailable") }
+    let path = try { std.ffi.CStr.from_str(root)? } catch { std.Malformed { .. } => return .Err("invalid path") }
+    let buf = std.bytes.Bytes.zeroed(37)
+    let ok: [u8] = buf.slice_mut(0, 37)
+    if FseventsNative.volume_uuid(path, mut ok) != 0 { return .Err("FSEventsCopyUUIDForDevice failed") }
+    let text = std.text.from_utf8_lossy(ok)
+    let uuid = if text.contains("\0") { text.split("\0")[0].clone() } else { text.clone() }
+    .Ok(uuid)
+}
+
+pub fn volume_fsevents_persistent(root: str) -> bool needs { std.os.Libc, FseventsNative, std.mem.Arena } {
+    if std.os.target_os() != 1 { return false }
+    let path = try { std.ffi.CStr.from_str(root)? } catch { std.Malformed { .. } => return false }
+    let out = FseventsOutI32 { value: 0 }
+    if FseventsNative.volume_persistent(path, mut out) != 0 { return false }
+    out.value != 0
+}
+
+pub fn fsevents_current_event_id() -> Result<u64, str> needs { std.os.Libc, FseventsNative } {
+    if std.os.target_os() != 1 { return .Err("fsevents unavailable") }
+    let out = FseventsOutU64 { value: 0 }
+    let rc = FseventsNative.current_event_id(mut out)
+    if rc != 0 { return .Err("current_event_id rc=$rc") }
+    .Ok(out.value)
+}
+
+pub fn fsevents_collect_backend(backend: FseventsBackend, roots: Vec<str>, since_id: u64) -> FseventsCollect needs { std.os.Libc, FseventsNative, std.mem.Arena } {
+    match backend {
+        .Fake { events, last_id, uuid, persistent } => {
+            return FseventsCollect {
+                events: events.clone(),
+                stream_flags: aggregate_flags(events),
+                last_id,
+                volume_uuid: uuid.clone(),
+                volume_persistent: persistent,
+                unsupported: false,
+                native_error: false,
+                error_detail: .None,
+            }
+        }
+        .Real => ()
+    }
+    if std.os.target_os() != 1 {
+        return FseventsCollect { events: [], stream_flags: 0, last_id: since_id, volume_uuid: "", volume_persistent: false, unsupported: true, native_error: false, error_detail: .None }
+    }
+    if roots.is_empty() {
+        return FseventsCollect { events: [], stream_flags: 0, last_id: since_id, volume_uuid: "", volume_persistent: false, unsupported: true, native_error: false, error_detail: .None }
+    }
+    let scan_root = roots[0].clone()
+    let vol_uuid = match volume_fsevents_uuid(scan_root) {
+        .Ok(v) => v
+        .Err(_) => ""
+    }
+    let persistent = volume_fsevents_persistent(scan_root)
+    let paths_buf = std.bytes.Bytes.zeroed(PATH_BUF)
+    let lens_buf: buf<u32> = std.buf.filled<u32>(MAX_FSEVENTS, 0)
+    let eflags_buf: buf<u32> = std.buf.filled<u32>(MAX_FSEVENTS, 0)
+    let last_out = FseventsOutU64 { value: since_id }
+    let flags_out = FseventsOutU32 { value: 0 }
+    let count_out = FseventsOutU64 { value: 0 }
+    let c_root = try { std.ffi.CStr.from_str(scan_root)? } catch { std.Malformed { .. } => {
+        return FseventsCollect { events: [], stream_flags: 0, last_id: since_id, volume_uuid: vol_uuid, volume_persistent: persistent, unsupported: true, native_error: false, error_detail: .None }
+    } }
+    let paths_slice: [u8] = paths_buf.slice_mut(0, PATH_BUF)
+    let lens_slice: [u32] = std.buf.slice_mut<u32>(mut lens_buf, 0, MAX_FSEVENTS)
+    let eflags_slice: [u32] = std.buf.slice_mut<u32>(mut eflags_buf, 0, MAX_FSEVENTS)
+    let rc = FseventsNative.collect(c_root, since_id, mut last_out, mut flags_out, mut paths_slice, PATH_BUF, mut lens_slice, MAX_FSEVENTS, mut count_out, mut eflags_slice)
+    if rc != 0 {
+        return FseventsCollect {
+            events: [],
+            stream_flags: 0,
+            last_id: since_id,
+            volume_uuid: vol_uuid,
+            volume_persistent: persistent,
+            unsupported: false,
+            native_error: true,
+            error_detail: .Some("FSEvents collect failed (rc=$rc)"),
+        }
+    }
+    let count = count_out.value
+    let last_id = last_out.value
+    let flags = flags_out.value
+    let parsed = decode_event_paths(paths_slice, lens_slice, eflags_slice, count)
+    FseventsCollect { events: parsed, stream_flags: flags, last_id, volume_uuid: vol_uuid, volume_persistent: persistent, unsupported: false, native_error: false, error_detail: .None }
+}
+
+fn aggregate_flags(events: Vec<RawFsevent>) -> u32 {
+    let flags: u32 = 0
+    for e in events { flags = flags | e.flags }
+    flags | FLAG_HISTORY_DONE
+}
+
+fn decode_event_paths(buf: [u8], lens: [u32], eflags: [u32], count: u64) -> Vec<RawFsevent> {
+    let rows: Vec<RawFsevent> = []
+    let off: u64 = 0
+    for i in 0..count {
+        let len = lens[i].to_u64()
+        let slice = buf[off..off + len]
+        off += len + 1
+        rows.push(RawFsevent { path: std.text.from_utf8_lossy(slice), flags: eflags[i] })
+    }
+    rows
+}
+
+/// macOS exposes the same volume as `/var/...` and `/private/var/...`; FSEvents paths may disagree with scan roots.
+pub fn fsevents_path_identity(path: str) -> str {
+    let p = strip_slash(path)
+    // macOS FSEvents often omits /private; scan roots and TempDir paths may include it.
+    if p.starts_with("/private/") { return p[8..p.len()].clone() }
+    p
+}
+
+/// Map an identity path (`/var/...`) back onto the scan root's original prefix (`/private/var/...`).
+pub fn fsevents_restore_scan_path(root: str, path: str) -> str {
+    let r = strip_slash(root)
+    let r_id = fsevents_path_identity(root)
+    let p = fsevents_path_identity(path)
+    if p == r_id { return r.clone() }
+    if r_id != "" && p.starts_with("$r_id/") { return "$r${p[r_id.len()..p.len()]}" }
+    path.clone()
+}
+
+fn item_change_flags() -> u32 {
+    FLAG_ITEM_CREATED | FLAG_ITEM_REMOVED | FLAG_ITEM_INODE_META_MOD | FLAG_ITEM_RENAMED | FLAG_ITEM_MODIFIED | FLAG_ITEM_FINDER_INFO_MOD | FLAG_ITEM_CHANGE_OWNER | FLAG_ITEM_XATTR_MOD | FLAG_ITEM_CLONED
+}
+
+fn event_path_is_dir(e: RawFsevent, path: str) -> bool needs { std.sys.Fs } {
+    if (e.flags & FLAG_ITEM_IS_DIR) != 0 { return true }
+    if (e.flags & FLAG_ITEM_IS_FILE) != 0 { return false }
+    host_path_is_dir(path)
+}
+
+/// True when a file directly under `root` changed, or a direct child of `root` was removed/renamed.
+fn event_changes_root_listing(root: str, e: RawFsevent) -> bool needs { std.sys.Fs } {
+    let r = fsevents_path_identity(root)
+    let p = normalize_event_path(root, e.path)
+    if p == "" || p == r { return false }
+    if (e.flags & (FLAG_ITEM_REMOVED | FLAG_ITEM_RENAMED)) != 0 { return parent_dir(p) == r }
+    if event_path_is_dir(e, p) { return false }
+    parent_dir(p) == r
+}
+
+pub fn fsevents_dirs_to_rescan(root: str, events: Vec<RawFsevent>, stream_flags: u32) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let r = fsevents_path_identity(root)
+    let root_listing = false
+    for e in events {
+        if (e.flags & FLAG_HISTORY_DONE) != 0 { continue }
+        let p = normalize_event_path(root, e.path)
+        if p == "" { continue }
+        if event_changes_root_listing(root, e) { root_listing = true }
+        if (e.flags & FLAG_ITEM_REMOVED) != 0 {
+            dirs.push(parent_dir(p))
+            continue
+        }
+        if (e.flags & item_change_flags()) != 0 {
+            dirs.push(if event_path_is_dir(e, p) { p.clone() } else { parent_dir(p) })
+        } else if (stream_flags & FLAG_MUST_SCAN_SUBDIRS) != 0 {
+            dirs.push(p)
+        }
+    }
+    let has_child = false
+    for d in dirs {
+        let p = fsevents_path_identity(d)
+        if p != r && under_root(p, r) { has_child = true }
+    }
+    let narrowed: Vec<str> = []
+    for d in dirs {
+        let p = fsevents_path_identity(d)
+        if p == r && has_child && !root_listing { continue }
+        narrowed.push(d.clone())
+    }
+    collapse_scan_dirs(root, narrowed)
+}
+
+fn normalize_event_path(root: str, path: str) -> str {
+    let r = fsevents_path_identity(root)
+    let p = fsevents_path_identity(path)
+    if p == r || under_root(p, r) { return p }
+    ""
+}
+
+pub fn parent_dir(path: str) -> str {
+    let norm = strip_slash(path)
+    let ix = try { norm.rfind("/")? } catch { std.NotFound { .. } => return norm }
+    if ix == 0 { norm } else { norm[0..ix].clone() }
+}
+
+fn host_path_is_dir(p: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(p) {
+        .Ok(st) => (st.mode & 0xF000) == 0x4000
+        .Err(_) => false
+    }
+}
+
+pub fn collapse_scan_dirs(root: str, dirs: Vec<str>) -> Vec<str> {
+    let r = fsevents_path_identity(root)
+    let uniq: Vec<str> = []
+    for d in dirs {
+        let p = fsevents_path_identity(d)
+        if p == "" || !under_root(p, r) { continue }
+        if !uniq.contains(p.clone()) { uniq.push(p) }
+    }
+    uniq.sort_by { (a: str, b: str) -> Ordering => a.len().cmp(b.len()) }
+    let kept: Vec<str> = []
+    for d in uniq {
+        let covered = false
+        for k in kept { if d == k || under_root(d, k) { covered = true } }
+        if !covered { kept.push(d.clone()) }
+    }
+    kept
+}
+
+pub fn stream_requires_fallback(flags: u32) -> Option<str> {
+    if (flags & FLAG_USER_DROPPED) != 0 { return .Some("UserDropped") }
+    if (flags & FLAG_KERNEL_DROPPED) != 0 { return .Some("KernelDropped") }
+    if (flags & FLAG_ROOT_CHANGED) != 0 { return .Some("RootChanged") }
+    if (flags & FLAG_MOUNT) != 0 { return .Some("Mount") }
+    if (flags & FLAG_UNMOUNT) != 0 { return .Some("Unmount") }
+    if (flags & FLAG_MUST_SCAN_SUBDIRS) != 0 { return .Some("MustScanSubDirs") }
+    .None
+}

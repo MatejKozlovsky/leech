@@ -30,7 +30,7 @@ pub fn McpState.new(move launch: McpLaunch) -> McpState {
     McpState { launch, cache: ScanCache {}, plans: PlanStore { plans: [] }, tm: .Real }
 }
 
-pub fn run_mcp(args: [str]) -> u8 needs { std.sys.Stdio, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+pub fn run_mcp(args: [str]) -> u8 needs { std.sys.Stdio, std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
     let launch = match McpLaunch.parse(args) {
         .Ok(l) => l
         .Err(problem) => { std.sys.Stdio.eprintln("leech mcp: $problem"); return 1 }
@@ -69,7 +69,7 @@ pub fn run_mcp(args: [str]) -> u8 needs { std.sys.Stdio, std.os.Libc, Folder, Vo
     }
 }
 
-fn handle_event(mut session: mcp.Session, mut state: McpState, move event: mcp.Event) needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+fn handle_event(mut session: mcp.Session, mut state: McpState, move event: mcp.Event) needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
     match move event {
         .CallTool(call) => {
             let out = dispatch_tool(mut state, call)
@@ -79,7 +79,7 @@ fn handle_event(mut session: mcp.Session, mut state: McpState, move event: mcp.E
     }
 }
 
-pub fn dispatch_tool(mut state: McpState, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+pub fn dispatch_tool(mut state: McpState, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.os.Libc, Folder, Volume, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
     let name = call.name
     let launch = state.launch
     let now = seconds_now()
@@ -169,7 +169,7 @@ priv struct PathArgs { path: str }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct ScanToolArgs { path: str, refresh: Option<bool> = .None }
+priv struct ScanToolArgs { path: str, refresh: Option<bool> = .None, mode: Option<str> = .None, verify: Option<bool> = .None }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -180,6 +180,8 @@ priv struct LargestToolArgs {
     depth: Option<u64> = .None
     min_bytes: Option<u64> = .None
     refresh: Option<bool> = .None
+    mode: Option<str> = .None
+    verify: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -192,6 +194,8 @@ priv struct CleanupToolArgs {
     query: Option<str> = .None
     include_worktrees: Option<bool> = .None
     refresh: Option<bool> = .None
+    mode: Option<str> = .None
+    verify: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -206,6 +210,8 @@ priv struct ChangesSinceArgs {
     limit: Option<u64> = .None
     min_delta_bytes: Option<u64> = .None
     refresh: Option<bool> = .None
+    mode: Option<str> = .None
+    verify: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -217,7 +223,7 @@ priv struct DiskStatusArgs {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct ReclaimArgs { path: str, limit: Option<u64> = .None, refresh: Option<bool> = .None }
+priv struct ReclaimArgs { path: str, limit: Option<u64> = .None, refresh: Option<bool> = .None, mode: Option<str> = .None, verify: Option<bool> = .None }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -251,11 +257,28 @@ pub struct ScanPathOut {
     pub report: DiskScanSummary
     pub scanned_at_unix: u32
     pub from_cache: bool
+    pub mode_used: str
+    pub changed_dirs: Vec<str>
+    pub rescanned_bytes: u64
+    pub fallback_reason: Option<str>
+    pub fsevents_error_detail: Option<str>
+    pub fsevents_last_id: Option<u64>
+    pub verify_drift_bytes: Option<i64>
 }
 
-fn run_scan_path(mut state: McpState, args: ScanToolArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+fn scan_opts(launch: McpLaunch, refresh: bool, mode: Option<str>, verify: bool) -> AcquireScanOpts needs { std.sys.Env } {
+    AcquireScanOpts {
+        refresh,
+        mode: parse_scan_mode(mode),
+        verify,
+        backend: mcp_fsevents_backend_from_env(),
+    }
+}
+
+fn run_scan_path(mut state: McpState, args: ScanToolArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.mem.Arena, FseventsNative } {
     let launch = state.launch
-    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, args.refresh ?? false, now)
+    let opts = scan_opts(launch, args.refresh ?? false, args.mode, args.verify ?? false)
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, opts, now)
     state.cache = cache
     match res {
         .Ok(acq) => {
@@ -265,6 +288,7 @@ fn run_scan_path(mut state: McpState, args: ScanToolArgs, now: u32) -> mcp.Tool.
             let scanned_at = acq.scanned_at_unix
             let from_cache = acq.from_cache
             let scan_ms = acq.scan_ms
+            let diag = acq.diagnostics.clone()
             let (taken, cache2) = checkout_scan(move state.cache, move acq)
             let entry = match taken {
                 .Ok(v) => v
@@ -277,16 +301,29 @@ fn run_scan_path(mut state: McpState, args: ScanToolArgs, now: u32) -> mcp.Tool.
             let env = ScanEnvelope { scanned_at_unix: scanned_at, from_cache, scan_ms }
             let report = summary_at_scope(entry.disk, scope, scan_ms, scanned_at, from_cache, resolved_path.clone())
             state.cache = checkin_scan(move state.cache, cache_key, resolved_path, move entry, launch, now)
-            let out = ScanPathOut { report: report.clone(), scanned_at_unix: env.scanned_at_unix, from_cache: env.from_cache }
+            let d = diag
+            let out = ScanPathOut {
+                report: report.clone(),
+                scanned_at_unix: env.scanned_at_unix,
+                from_cache: env.from_cache,
+                mode_used: d.mode_used.clone(),
+                changed_dirs: d.changed_dirs.clone(),
+                rescanned_bytes: d.rescanned_bytes,
+                fallback_reason: d.fallback_reason.clone(),
+                fsevents_error_detail: d.fsevents_error_detail.clone(),
+                fsevents_last_id: d.fsevents_last_id,
+                verify_drift_bytes: d.verify_drift_bytes,
+            }
             tool_json_summary(out, summarize_scan(report, env))
         }
         .Err(problem) => mcp.Tool.Result.error(problem)
     }
 }
 
-fn run_largest(mut state: McpState, args: LargestToolArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+fn run_largest(mut state: McpState, args: LargestToolArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.mem.Arena, FseventsNative } {
     let launch = state.launch
-    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, args.refresh ?? false, now)
+    let opts = scan_opts(launch, args.refresh ?? false, args.mode, args.verify ?? false)
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, opts, now)
     state.cache = cache
     match res {
         .Ok(acq) => {
@@ -327,9 +364,10 @@ fn run_largest(mut state: McpState, args: LargestToolArgs, now: u32) -> mcp.Tool
 @derive(std.Json)
 priv struct LargestOut { rows: Vec<EntryRow>, scanned_at_unix: u32, from_cache: bool }
 
-fn run_cleanup(mut state: McpState, args: CleanupToolArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+fn run_cleanup(mut state: McpState, args: CleanupToolArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.mem.Arena, FseventsNative } {
     let launch = state.launch
-    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, args.refresh ?? false, now)
+    let opts = scan_opts(launch, args.refresh ?? false, args.mode, args.verify ?? false)
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, opts, now)
     state.cache = cache
     match res {
         .Ok(acq) => {
@@ -382,7 +420,7 @@ fn run_list_snapshots(launch: McpLaunch, args: ListSnapshotsArgs) -> mcp.Tool.Re
     tool_json_summary(ListSnapshotsOut { snapshots: metas.clone() }, "${metas.len()} stored snapshots")
 }
 
-fn run_changes_since(mut state: McpState, args: ChangesSinceArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys } {
+fn run_changes_since(mut state: McpState, args: ChangesSinceArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.mem.Arena, FseventsNative } {
     let since = args.since ?? "last"
     let resolved = match state.launch.read.resolve(args.path) {
         .Ok(p) => p
@@ -393,7 +431,8 @@ fn run_changes_since(mut state: McpState, args: ChangesSinceArgs, now: u32) -> m
         .Err(problem) => return mcp.Tool.Result.error(problem)
     }
     let launch = state.launch
-    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, args.refresh ?? false, now)
+    let opts = scan_opts(launch, args.refresh ?? false, args.mode, args.verify ?? false)
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, opts, now)
     state.cache = cache
     match res {
         .Ok(acq) => {
@@ -441,9 +480,10 @@ fn run_disk_status(launch: McpLaunch, tm: TmutilBackend, args: DiskStatusArgs) -
     }
 }
 
-fn run_reclaim(mut state: McpState, args: ReclaimArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process } {
+fn run_reclaim(mut state: McpState, args: ReclaimArgs, now: u32) -> mcp.Tool.Result needs { std.tasks.Tasks, std.os.Libc, Folder, Volume, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.FsSys, std.sys.Process, std.mem.Arena, FseventsNative } {
     let launch = state.launch
-    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, args.refresh ?? false, now)
+    let opts = scan_opts(launch, args.refresh ?? false, args.mode, args.verify ?? false)
+    let (res, cache) = acquire_scan(move state.cache, launch, launch.read, launch.state_dir, args.path, opts, now)
     state.cache = cache
     match res {
         .Ok(acq) => {
@@ -453,6 +493,7 @@ fn run_reclaim(mut state: McpState, args: ReclaimArgs, now: u32) -> mcp.Tool.Res
             let from_cache = acq.from_cache
             let scan_ms = acq.scan_ms
             let scope = acq.scope
+            let diag = acq.diagnostics.clone()
             let (taken, cache2) = checkout_scan(move state.cache, move acq)
             let entry = match taken {
                 .Ok(v) => v
@@ -470,6 +511,7 @@ fn run_reclaim(mut state: McpState, args: ReclaimArgs, now: u32) -> mcp.Tool.Res
                 scan_ms,
                 from_cache,
                 resolved_path: resolved_path.clone(),
+                diagnostics: diag,
             }
             let est = reclaim_estimate(mut entry.disk, acq_info, state.tm, args.limit ?? 50)
             state.cache = checkin_scan(move state.cache, cache_key, resolved_path, move entry, launch, now)
@@ -577,15 +619,12 @@ pub fn build_mcp_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
 
 pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
     let path_schema = mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}"#)?
-    let scan_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"path":{"type":"string"},"refresh":{"type":"boolean"}},"required":["path"]}"#,
-    )?
+    let mode_enum = r#","mode":{"type":"string","enum":["auto","incremental","full"]},"verify":{"type":"boolean"}"#
+    let scan_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"refresh\":{\"type\":\"boolean\"}$mode_enum},\"required\":[\"path\"]}")?
     let largest_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer","minimum":1},"kind":{"type":"string","enum":["folders","files","both"]},"depth":{"type":"integer","minimum":1},"min_bytes":{"type":"integer","minimum":0},"refresh":{"type":"boolean"}},"required":["path"]}"#,
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\",\"minimum\":1},\"kind\":{\"type\":\"string\",\"enum\":[\"folders\",\"files\",\"both\"]},\"depth\":{\"type\":\"integer\",\"minimum\":1},\"min_bytes\":{\"type\":\"integer\",\"minimum\":0},\"refresh\":{\"type\":\"boolean\"}$mode_enum},\"required\":[\"path\"]}",
     )?
-    let cleanup_schema = mcp.Schema.parse(
-        r#"{"type":"object","properties":{"path":{"type":"string"},"min_size_tier":{"type":"integer","minimum":0,"maximum":4},"min_age_tier":{"type":"integer","minimum":0,"maximum":4},"categories":{"type":"array","items":{"type":"string"}},"query":{"type":"string"},"include_worktrees":{"type":"boolean"},"refresh":{"type":"boolean"}},"required":["path"]}"#,
-    )?
+    let cleanup_schema = mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"min_size_tier\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4},\"min_age_tier\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4},\"categories\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"query\":{\"type\":\"string\"},\"include_worktrees\":{\"type\":\"boolean\"},\"refresh\":{\"type\":\"boolean\"}$mode_enum},\"required\":[\"path\"]}")?
     let empty = mcp.Schema.empty_object()
     let tools: Vec<mcp.Tool> = [
         tool_read("agent_folders", "Granted read/write roots and maintenance flags.", empty, "Agent folders"),
@@ -597,9 +636,7 @@ pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
         tool_read(
             "changes_since",
             "Compare current scan against a stored snapshot.",
-            mcp.Schema.parse(
-                r#"{"type":"object","properties":{"path":{"type":"string"},"since":{"type":"string"},"limit":{"type":"integer"},"min_delta_bytes":{"type":"integer"},"refresh":{"type":"boolean"}},"required":["path"]}"#,
-            )?,
+            mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"since\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"min_delta_bytes\":{\"type\":\"integer\"},\"refresh\":{\"type\":\"boolean\"}$mode_enum},\"required\":[\"path\"]}")?,
             "Changes since",
         ),
         tool_read(
@@ -608,7 +645,7 @@ pub fn build_catalog(launch: McpLaunch) -> mcp.Catalog fails { mcp.Error } {
             mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"},"warn_free_bytes":{"type":"integer"}}}"#)?,
             "Disk status",
         ),
-        tool_read("reclaim_estimate", "Ranked reclaim opportunities.", mcp.Schema.parse(r#"{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"},"refresh":{"type":"boolean"}},"required":["path"]}"#)?, "Reclaim estimate"),
+        tool_read("reclaim_estimate", "Ranked reclaim opportunities.", mcp.Schema.parse("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"refresh\":{\"type\":\"boolean\"}$mode_enum},\"required\":[\"path\"]}")?, "Reclaim estimate"),
         tool_read(
             "list_local_snapshots",
             "List tmutil local snapshots (macOS).",

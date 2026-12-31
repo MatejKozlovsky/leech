@@ -83,7 +83,7 @@ leech mcp --http 100.64.0.5:8765 --token-file ~/.config/leech/mcp.token \
   --automation-read-root "$HOME" --state-dir ~/.local/state/leech/mcp
 ```
 
-See [docs/mcp.md](docs/mcp.md) and [.mcp.json](.mcp.json) for tools, annotations, LaunchAgent plist (`--print-launchd-plist`), and remote registration (`POST /mcp`, `Authorization: Bearer`).
+See [docs/mcp.md](docs/mcp.md) and [.mcp.json](.mcp.json) for tools, annotations, LaunchAgent plist (`--print-launchd-plist`), and remote registration (`POST /mcp`, `Authorization: Bearer`). On macOS, MCP scan tools accept `mode: auto|incremental|full` and Leech can patch its in-process scan cache from FSEvents; use `leech ROOT --time --incremental` to benchmark incremental rescans (requires a prior snapshot under the MCP state dir for best results).
 
 To smoke-test the packaged renderer without a desktop session, run:
 
